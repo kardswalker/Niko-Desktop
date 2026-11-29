@@ -62,4 +62,13 @@ public static class Interpolation
         }
         return -1;
     }
+
+    /// <summary>Fills in a template. A failing expression gives an empty string (§4.4).</summary>
+    public static string Render(string text, ExprEnv env)
+    {
+        var b = new StringBuilder();
+        foreach (var p in Split(text))
+            b.Append(!p.IsExpression ? p.Text : p.Broken ? "" : Expressions.Text(p.Text, env));
+        return b.ToString();
+    }
 }

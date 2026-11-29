@@ -32,6 +32,12 @@ public static class ScriptValidator
             if (step.Into is not null && !step.HasValue)
                 bag.Warn("into.useless", $"{step.Path}.into", $"\"{step.Name}\" 没有返回值，\"into\" 不会写入任何东西。");
 
+            if (tier == Tier.Full)
+            {
+                if (step.When is { } w) Check(bag, $"{step.Path}.when", w);
+                if (step is IfStep i) Check(bag, $"{step.Path}.if", i.Condition);
+                foreach (var (path, text) in Texts(step)) CheckTemplate(bag, path, text);
+            }
         }
 
         Unreachable(bag, script.Steps);
@@ -62,6 +68,20 @@ public static class ScriptValidator
             case ChoiceStep c:
                 for (var i = 0; i < c.Options.Count; i++) yield return ($"{c.Path}.choice[{i}].label", c.Options[i].Label);
                 break;
+        }
+    }
+
+    static void Check(DiagnosticBag bag, string path, string expression)
+    {
+        if (Expressions.Check(expression) is { } d) bag.Add(d with { Path = path });
+    }
+
+    static void CheckTemplate(DiagnosticBag bag, string path, string text)
+    {
+        foreach (var part in Interpolation.Split(text))
+        {
+            if (part.Broken) bag.Error("expr.syntax", path, "“${” 没有对应的 “}”。要写字面的 ${ 请用 $${。");
+            else if (part.IsExpression) Check(bag, path, part.Text);
         }
     }
 }
