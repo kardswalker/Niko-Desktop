@@ -9,21 +9,39 @@ using System.Windows.Threading;
 
 namespace NikoDesktop;
 
-public sealed class PetWindow : Window
+/// <summary>Niko on the desktop. Wanders on its own, and performs scripts through <see cref="IPetStage"/>.</summary>
+public sealed class PetWindow : Window, IPetStage
 {
     const double Speed = 55;                       // WPF units per second at scale 2
+    const double MoveStepUnits = 160;              // move left/right: 160 × scale (§3.4)
     readonly Settings settings;
     Assets assets;
     readonly Image sprite = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly CancellationTokenSource life = new();
+    readonly DialogStage dialogStage;
+    readonly Director director;
+    readonly SessionState session = new();
     DialogWindow? dialog;
 
     Direction facing = Direction.Down;
     Point? target;
-    double last, wait = 3, walked, x, y, nextIdleTalk = 600;
-    bool pressed, dragging;
-    Point pressScreen, pressWindow;
+    double last, wait = 3, walked, x, y, nextIdleTalk = 600, emoteDy;
+    bool pressed, dragging, scriptRunning;
+    Point pressScreen, pressWindow, scriptStart;
+
+    /// <summary><paramref name="Speed"/>: WPF units per second for this walk.</summary>
+    sealed record ScriptMove(Point Target, double Speed, TaskCompletionSource<StepResult> Done);
+
+    /// <summary>
+    /// A scripted walk uses the wandering speed, but a long one speeds up so it takes at most this long:
+    /// at 55 units/s a walk across a 1920-pixel screen would take over 30 s and always hit the 15 s move timeout (§10.2).
+    /// </summary>
+    const double LongestWalkSeconds = 10;
+    ScriptMove? scriptMove;
+    CancellationTokenSource? emote;
+    TaskCompletionSource<bool>? clickWait;
 
     public PetWindow(Settings settings, Assets assets)
     {
@@ -42,6 +60,9 @@ public sealed class PetWindow : Window
         ApplyScale();
         BuildMenu();
 
+        dialogStage = new DialogStage(() => dialog, Dialog, settings, () => this.assets);
+        director = new Director(this, dialogStage, AiSay, Memory.Remember) { UserName = () => settings.PlayerName };
+
         var area = SystemParameters.WorkArea;
         x = Left = area.Right - Width - 120;
         y = Top = area.Bottom - Height;
@@ -52,8 +73,22 @@ public sealed class PetWindow : Window
         LostMouseCapture += (_, _) => { pressed = dragging = false; };
         timer.Tick += (_, _) => Step();
         timer.Start();
-        Closed += (_, _) => { timer.Stop(); dialog?.Close(); };
+        Closed += (_, _) => { life.Cancel(); timer.Stop(); dialog?.Close(); };
     }
+
+    public Director Director => director;
+
+    /// <summary>Runs a script on this Niko. Exceptions never escape; the result says how it ended.</summary>
+    public async Task<RunResult> Perform(Script script, ScriptSource source, RunKind kind, CancellationToken ct = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, life.Token);
+        var r = await director.RunAsync(script, source, session, linked.Token, kind);
+        DebugLog.Write($"脚本结束（{kind}）：{r.Reason}{(r.Detail is null ? "" : " " + r.Detail)}");
+        return r;
+    }
+
+    // ai_say goes to the model in M5; until then every request falls back.
+    Task<AiSayResult> AiSay(AiSayRequest request, CancellationToken ct) => Task.FromResult(new AiSayResult(false, "", ""));
 
     void ApplyScale()
     {
@@ -84,7 +119,7 @@ public sealed class PetWindow : Window
         {
             if (MessageBox.Show("要让 Niko 忘掉所有聊天记录和记住的事吗？这无法撤销。", "Niko", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
             {
-                dialog?.Close();
+                CloseDialog("清除记忆");
                 new Memory().Save();
             }
         });
@@ -96,9 +131,15 @@ public sealed class PetWindow : Window
 
     static void Edit(string path) => Process.Start(new ProcessStartInfo("notepad.exe", $"\"{path}\"") { UseShellExecute = true });
 
+    void CloseDialog(string reason)
+    {
+        director.CancelCurrent(reason);
+        dialog?.Close();
+    }
+
     void OpenSettings()
     {
-        dialog?.Close();
+        CloseDialog("打开设置");
         var w = new SettingsWindow(settings);
         if (w.ShowDialog() != true) return;
         if (w.NewAssets is { } a) assets = a;
@@ -113,8 +154,16 @@ public sealed class PetWindow : Window
         if (dialog is null)
         {
             var d = new DialogWindow(settings, assets);
-            d.Closed += (_, _) => { if (dialog == d) dialog = null; };
+            d.Closed += (_, _) =>
+            {
+                if (dialog != d) return;
+                dialog = null;
+                session.Reset();        // session variables and notes live as long as the box
+            };
+            d.MessageSent += m => _ = Reply(d, m);
+            dialogStage.Attach(d);
             dialog = d;
+            Follow();
         }
         return dialog;
     }
@@ -122,12 +171,51 @@ public sealed class PetWindow : Window
     public void OpenChat()
     {
         target = null;
-        facing = Direction.Down;
-        sprite.Source = assets.Walk(facing, 0);
+        if (!scriptRunning) { facing = Direction.Down; sprite.Source = assets.Walk(facing, 0); }
         var d = Dialog();
+        var fresh = d.IsBlank;
         d.OpenChat();
         Follow();
+        // §5.4: a greeting replaces idle talk; during a reply or another greeting the box only switches to chat mode.
+        if (director.CurrentKind == RunKind.Idle || (!director.IsRunning && fresh))
+            _ = Perform(Greeting(), ScriptSource.Builtin, RunKind.Greeting, d.Life);
     }
+
+    // Replaced by the built-in script library in M6.
+    Script Greeting() => Script.Of(new SayStep("steps[0]", null, null,
+        settings.PlayerName.Length > 0 ? $"噢！{settings.PlayerName}。怎么了？" : "噢！怎么了？", "smile"));
+
+    Script Idle()
+    {
+        var r = Brain.Idle();
+        return Script.Of(new SayStep("steps[0]", null, null, r.Text, r.Face));
+    }
+
+    /// <summary>The player sent a line: ask the model, then perform its answer.</summary>
+    async Task Reply(DialogWindow d, string message)
+    {
+        director.CancelCurrent("玩家发了新消息");
+        d.BeginThinking();
+        Script script;
+        var ok = false;
+        try
+        {
+            var reply = await Brain.Ask(settings, message, d.Life);
+            script = Script.Of(new SayStep("steps[0]", null, null, reply.Text, reply.Face));
+            ok = true;
+        }
+        catch (Exception e)
+        {
+            if (d.Life.IsCancellationRequested) return;          // the box was closed while waiting
+            // Network and API failures end here: say what happened and keep the typed message for a retry.
+            script = Script.Of(new SayStep("steps[0]", null, null, "我好像... 连不上了。\n" + (e is TaskCanceledException ? "请求超时。" : e.Message), "distressed"));
+        }
+        if (d.Life.IsCancellationRequested) return;
+        d.EndThinking(clearInput: ok);
+        await Perform(script, ok ? ScriptSource.Model : ScriptSource.Builtin, RunKind.Reply, d.Life);
+    }
+
+    // ---- mouse
 
     void OnPress(object sender, MouseButtonEventArgs e)
     {
@@ -142,6 +230,12 @@ public sealed class PetWindow : Window
         if (!pressed) return;
         var delta = CursorPosition() - pressScreen;
         if (!dragging && delta.Length < 4) return;
+        if (!dragging)
+        {
+            // §5.5: dragging ends a scripted walk (the script goes on) and stops an emote at once.
+            if (scriptMove is { } m) { scriptMove = null; m.Done.TrySetResult(StepResult.Fail(StepCodes.Interrupted)); }
+            emote?.Cancel();
+        }
         dragging = true;
         target = null;
         Move(pressWindow.X + delta.X, pressWindow.Y + delta.Y);
@@ -152,7 +246,8 @@ public sealed class PetWindow : Window
         var click = pressed && !dragging;
         var dragged = dragging;
         ReleaseMouseCapture();
-        if (click) OpenChat();
+        if (click && clickWait is { } w) { clickWait = null; w.TrySetResult(true); }   // wait_for click takes the click
+        else if (click) OpenChat();
         else if (dragged)
         {
             var a = WorkArea();
@@ -161,6 +256,8 @@ public sealed class PetWindow : Window
         }
     }
 
+    // ---- frame loop
+
     void Step()
     {
         var now = clock.Elapsed.TotalSeconds;
@@ -168,13 +265,31 @@ public sealed class PetWindow : Window
         last = now;
         Follow();
         if (dragging) { sprite.Source = assets.Walk(Direction.Down, (int)(now * 6)); return; }
-        if (dialog is { IsChatting: true } || ContextMenu!.IsOpen) { target = null; sprite.Source = assets.Walk(facing, 0); return; }
+        if (emote is not null) return;                                  // the emote draws itself
+        if (ContextMenu!.IsOpen)                                        // §5.5: a scripted walk pauses, wandering stops
+        {
+            if (scriptMove is null) target = null;
+            sprite.Source = assets.Walk(facing, 0);
+            return;
+        }
+        if (scriptMove is { } m)
+        {
+            if (WalkToward(m.Target, dt, m.Speed)) { scriptMove = null; m.Done.TrySetResult(StepResult.Success()); }
+            return;
+        }
+        if (scriptRunning)                                              // §5.8: no wandering or idle talk during a script
+        {
+            nextIdleTalk += dt;
+            sprite.Source = assets.Walk(facing, 0);
+            return;
+        }
+        if (dialog is { IsChatting: true }) { target = null; sprite.Source = assets.Walk(facing, 0); return; }
 
         if (dialog is null && now > nextIdleTalk)       // now and then a remark of its own (fixed lines, no network)
         {
             nextIdleTalk = now + 480 + Random.Shared.Next(600);
-            Dialog().Say(Brain.Idle(), autoClose: true);
-            Follow();
+            _ = Perform(Idle(), ScriptSource.Builtin, RunKind.Idle);
+            return;
         }
 
         if (target is not { } t)
@@ -185,9 +300,20 @@ public sealed class PetWindow : Window
             walked = 0;
             return;
         }
+        if (WalkToward(t, dt, WanderSpeed))
+        {
+            target = null;
+            wait = 2 + Random.Shared.NextDouble() * 7;
+            if (Random.Shared.Next(3) > 0) { facing = Direction.Down; sprite.Source = assets.Walk(facing, 0); }
+        }
+    }
 
-        // Walk like in the game: along one axis at a time.
-        double unit = settings.Scale / 2.0, step = Speed * unit * dt, dx = t.X - x, dy = t.Y - y;
+    /// <summary>Walks like in the game, along one axis at a time. True when there.</summary>
+    double WanderSpeed => Speed * settings.Scale / 2.0;
+
+    bool WalkToward(Point t, double dt, double speed)
+    {
+        double unit = settings.Scale / 2.0, step = speed * dt, dx = t.X - x, dy = t.Y - y;
         if (Math.Abs(dx) > 0.5)
         {
             facing = dx < 0 ? Direction.Left : Direction.Right;
@@ -200,13 +326,13 @@ public sealed class PetWindow : Window
         }
         else
         {
-            target = null;
-            wait = 2 + Random.Shared.NextDouble() * 7;
-            if (Random.Shared.Next(3) > 0) facing = Direction.Down;
-            return;
+            Move(t.X, t.Y);
+            sprite.Source = assets.Walk(facing, 0);
+            return true;
         }
         walked += step;
         sprite.Source = assets.Walk(facing, (int)(walked / (12 * unit)));
+        return false;
     }
 
     Point PickTarget()
@@ -224,10 +350,175 @@ public sealed class PetWindow : Window
     void Move(double nx, double ny)
     {
         x = nx; y = ny;
-        Left = Math.Round(x); Top = Math.Round(y);
+        Left = Math.Round(x); Top = Math.Round(y + emoteDy);
     }
 
     void Follow() => dialog?.PlaceNear(new Rect(x, y, Width, Height), WorkArea());
+
+    // ---- IPetStage
+
+    public bool ScriptRunning
+    {
+        set
+        {
+            scriptRunning = value;
+            if (!value) wait = 2 + Random.Shared.NextDouble() * 7;      // §5.8: wandering waits anew after a script
+        }
+    }
+
+    public void MarkScriptStart() => scriptStart = new Point(x, y);
+
+    public void Turn(Direction direction)
+    {
+        facing = direction;
+        sprite.Source = assets.Walk(facing, 0);
+    }
+
+    /// <summary>The point a move step walks to, kept inside the work area of Niko's monitor.</summary>
+    public Point Resolve(MoveTarget t)
+    {
+        var a = WorkArea();
+        double maxX = a.Right - Width, maxY = a.Bottom - Height;
+        var p = t switch
+        {
+            NamedTarget { Name: "left" } => new Point(x - MoveStepUnits * settings.Scale, y),
+            NamedTarget { Name: "right" } => new Point(x + MoveStepUnits * settings.Scale, y),
+            NamedTarget { Name: "left_edge" } => new Point(a.Left, y),
+            NamedTarget { Name: "right_edge" } => new Point(maxX, y),
+            NamedTarget { Name: "center" } => new Point(a.Left + (maxX - a.Left) / 2, y),
+            NamedTarget { Name: "back" } => scriptStart,
+            RatioTarget r => new Point(a.Left + r.X * (maxX - a.Left), a.Top + r.Y * (maxY - a.Top)),
+            _ => new Point(x, y),
+        };
+        return new Point(Math.Round(Clamp(p.X, a.Left, maxX)), Math.Round(Clamp(p.Y, a.Top, maxY)));
+    }
+
+    public Task<StepResult> MoveAsync(MoveTarget t, CancellationToken ct)
+    {
+        scriptMove?.Done.TrySetResult(StepResult.Fail(StepCodes.Interrupted));
+        target = null;
+        walked = 0;
+        var done = new TaskCompletionSource<StepResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var to = Resolve(t);
+        var distance = Math.Abs(to.X - x) + Math.Abs(to.Y - y);
+        var move = new ScriptMove(to, Math.Max(WanderSpeed, distance / LongestWalkSeconds), done);
+        scriptMove = move;
+        // The token may fire on another thread (the move timeout); the walk is only touched on this one.
+        ct.Register(() => Dispatcher.BeginInvoke(() =>
+        {
+            if (scriptMove == move) { scriptMove = null; sprite.Source = assets.Walk(facing, 0); }
+            done.TrySetCanceled(ct);
+        }));
+        return done.Task;
+    }
+
+    public async Task<bool> WaitForClickAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        var click = clickWait = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var done = await Task.WhenAny(click.Task, Task.Delay(timeout, ct));
+            ct.ThrowIfCancellationRequested();
+            return done == click.Task;
+        }
+        finally { if (clickWait == click) clickWait = null; }
+    }
+
+    // ---- emotes, made from the walking frames (§5.6). One unit is one pixel at scale 1.
+
+    public async Task EmoteAsync(string name, CancellationToken ct)
+    {
+        emote?.Cancel();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        emote = stop;
+        var before = facing;
+        try
+        {
+            switch (name)
+            {
+                case "hop": await Hop(stop.Token); break;
+                case "hop_twice": await Hop(stop.Token); await Task.Delay(100, stop.Token); await Hop(stop.Token); break;
+                case "shake": await Poses([Direction.Left, Direction.Right, Direction.Left, Direction.Right, Direction.Down], 0.12, stop.Token); break;
+                case "look_around": await Poses([Direction.Left, Direction.Right], 0.5, stop.Token); await Poses([Direction.Down], 0.2, stop.Token); break;
+                case "spin":
+                    await Poses([Direction.Down, Direction.Left, Direction.Up, Direction.Right, Direction.Down, Direction.Left, Direction.Up, Direction.Right], 0.08, stop.Token);
+                    before = Direction.Down;
+                    break;
+                case "step":
+                    for (var f = 0; f < 8; f++) { sprite.Source = assets.Walk(facing, f); await Task.Delay(100, stop.Token); }
+                    break;
+                case "nod":
+                    facing = Direction.Down;
+                    for (var i = 0; i < 2; i++) await Bob(3, 0.25, stop.Token);
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }   // stopped by a drag: not an error
+        finally
+        {
+            if (emote == stop) emote = null;
+            emoteDy = 0;
+            facing = before;
+            sprite.Source = assets.Walk(facing, 0);
+            if (!dragging) Move(x, y);
+        }
+    }
+
+    Task Hop(CancellationToken ct) => Bob(-10, 0.35, ct, frame: 1);
+
+    /// <summary>Moves the sprite by <paramref name="units"/> and back along a smooth arc.</summary>
+    async Task Bob(double units, double seconds, CancellationToken ct, int frame = 0)
+    {
+        sprite.Source = assets.Walk(facing, frame);
+        var start = clock.Elapsed.TotalSeconds;
+        while (true)
+        {
+            var p = (clock.Elapsed.TotalSeconds - start) / seconds;
+            if (p >= 1) break;
+            emoteDy = units * settings.Scale * Math.Sin(Math.PI * p);
+            Move(x, y);
+            await Task.Delay(16, ct);
+        }
+        emoteDy = 0;
+        Move(x, y);
+    }
+
+    async Task Poses(Direction[] poses, double seconds, CancellationToken ct)
+    {
+        foreach (var d in poses)
+        {
+            facing = d;
+            sprite.Source = assets.Walk(d, 0);
+            await Task.Delay(TimeSpan.FromSeconds(seconds), ct);
+        }
+    }
+
+    /// <summary>
+    /// Debug aid for --run-script: draws only Niko and the text box, where they are relative to each other, into a PNG.
+    /// Nothing else on the screen is captured.
+    /// </summary>
+    public void Snapshot(string path)
+    {
+        var parts = new List<(Visual Visual, Rect Rect)> { ((Visual)Content, new Rect(Left, Top, ActualWidth, ActualHeight)) };
+        if (dialog is { IsVisible: true } d && d.Content is FrameworkElement box)
+            parts.Add((box, new Rect(d.Left, d.Top, box.ActualWidth, box.ActualHeight)));
+        var bounds = parts.Select(p => p.Rect).Aggregate(Rect.Union);
+        bounds.Inflate(8, 8);
+        var visual = new DrawingVisual();
+        RenderOptions.SetBitmapScalingMode(visual, BitmapScalingMode.NearestNeighbor);
+        using (var g = visual.RenderOpen())
+        {
+            g.DrawRectangle(new SolidColorBrush(Color.FromRgb(60, 90, 110)), null, new Rect(0, 0, bounds.Width, bounds.Height));
+            foreach (var (v, r) in parts)
+                g.DrawRectangle(new VisualBrush(v) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
+                    new Rect(r.X - bounds.X, r.Y - bounds.Y, r.Width, r.Height));
+        }
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(bounds.Width), (int)Math.Ceiling(bounds.Height), 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        var png = new System.Windows.Media.Imaging.PngBitmapEncoder { Frames = { System.Windows.Media.Imaging.BitmapFrame.Create(bitmap) } };
+        using var file = System.IO.File.Create(path);
+        png.Save(file);
+    }
 
     // ---- screen helpers (device pixels -> WPF units)
     Matrix FromDevice => PresentationSource.FromVisual(this)?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;

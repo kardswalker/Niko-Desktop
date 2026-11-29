@@ -91,7 +91,7 @@ public sealed class Director
         try { await Block(script.Steps, ctx, tail: true, ct); }
         catch (Stop s) { reason = s.Reason; }
         catch (LimitExceeded l) { reason = EndReason.LimitExceeded; detail = l.Message; DebugLog.Write($"脚本超出限额：{l.Message}"); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { reason = EndReason.Cancelled; }
+        catch (OperationCanceledException) { reason = EndReason.Cancelled; }   // also a box closed underneath a step
         finally
         {
             dialog.ClosedByUser -= Closed;
@@ -113,11 +113,16 @@ public sealed class Director
             var step = steps[i];
             if (++ctx.StepsRun > ExecContext.MaxRuntimeSteps) throw new LimitExceeded("limit.runtime_steps");
             if (ctx.OverTime) throw new LimitExceeded("limit.runtime");
-            if (step.When is { } when && !Expressions.Condition(when, Env(ctx))) continue;
+            if (step.When is { } when && !Expressions.Condition(when, Env(ctx)))
+            {
+                if (ctx.Source == ScriptSource.Debug) DebugLog.Write($"跳过 {step.Path} {step.Name}（when 为假）");
+                continue;
+            }
+            if (ctx.Source == ScriptSource.Debug) DebugLog.Write($"执行 {step.Path} {step.Name}");
 
             StepResult result;
             try { result = await Execute(step, ctx, tail && i == steps.Count - 1, ct); }
-            catch (Exception e) when (e is not (OperationCanceledException or Stop or LimitExceeded))
+            catch (Exception e) when (e is not (Stop or LimitExceeded) && !(e is OperationCanceledException && ct.IsCancellationRequested))
             {
                 DebugLog.Write($"{step.Path} ({step.Name}) 出错：{e.Message}");
                 result = StepResult.Fail(StepCodes.Failed, e.Message);

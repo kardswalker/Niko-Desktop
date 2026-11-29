@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
 using System.Windows.Media;
@@ -13,12 +14,13 @@ public static class App
     public static int Main(string[] args)
     {
         var settings = Settings.Load();
+        Expressions.Log = DebugLog.Write;
+        if (Environment.GetEnvironmentVariable("NIKO_DEBUG") is "1") DebugLog.FilePath = Path.Combine(Settings.DataDir, "debug.log");
 
         // --ask "text": one question without any window, for checking the connection.
         if (args is ["--ask", var question])
         {
-            // A windowed program has no console of its own: write UTF-8 to the redirected stream.
-            using var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            using var stdout = Console();
             try
             {
                 var r = Task.Run(() => Brain.Ask(settings, question)).GetAwaiter().GetResult();
@@ -28,6 +30,27 @@ public static class App
             catch (Exception e) { stdout.WriteLine("error: " + e.Message); return 1; }
         }
 
+        // --run-script file.json [--quit]: start Niko and perform the script at once (debug source, ai_say allowed).
+        // --quit (for automated checks) exits a few seconds after the script ends.
+        Script? debugScript = null;
+        var quitAfter = false;
+        StreamWriter? echo = null;
+        if (args is ["--run-script", var scriptFile, ..])
+        {
+            echo = Console();
+            quitAfter = args.Contains("--quit");
+            string json;
+            try { json = File.ReadAllText(scriptFile); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { echo.WriteLine("error: " + e.Message); return 1; }
+            var parsed = ScriptParser.ParseAndValidate(json, Tier.Full, ScriptSource.Debug);
+            foreach (var d in parsed.Diagnostics) echo.WriteLine(d.Display);
+            if (!parsed.Ok) { echo.WriteLine("脚本有错误，没有运行。"); return 1; }
+            debugScript = parsed.Script;
+            var writer = echo;
+            DebugLog.Written += line => { lock (writer) writer.WriteLine(line); };
+        }
+
+        Task.Run(Expressions.WarmUp);
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 
         Assets? assets = null;
@@ -36,6 +59,7 @@ public static class App
             try { assets = new Assets(settings.GameDir); }
             catch (Exception e)
             {
+                if (debugScript is not null) { echo!.WriteLine("error: 读不到 OneShot 的素材：" + e.Message); return 1; }
                 MessageBox.Show("读不到 OneShot 的素材，请选择游戏文件夹。\n" + e.Message, "Niko");
                 var pick = new Microsoft.Win32.OpenFolderDialog { Title = "选择 OneShot 游戏文件夹" };
                 if (pick.ShowDialog() != true) return 1;
@@ -47,21 +71,70 @@ public static class App
         // --render out.png: draws the text box and the walking frames to a picture (used to check the layout).
         if (args is ["--render", var output]) { Render(settings, assets, output); return 0; }
 
-        using var single = new Mutex(true, "NikoDesktop.single", out var first);
-        if (!first) { MessageBox.Show("Niko 已经在桌面上了。", "Niko"); return 0; }
+        using var single = new Mutex(true, MutexName(), out var first);
+        if (!first)
+        {
+            if (echo is not null) { echo.WriteLine("error: Niko 已经在桌面上了。"); return 1; }
+            MessageBox.Show("Niko 已经在桌面上了。", "Niko");
+            return 0;
+        }
 
         var pet = new PetWindow(settings, assets);
         pet.Closed += (_, _) => app.Shutdown();
-        app.DispatcherUnhandledException += (_, e) => { MessageBox.Show("出错了：" + e.Exception.Message, "Niko"); e.Handled = true; };
+        app.DispatcherUnhandledException += (_, e) =>
+        {
+            DebugLog.Write("未处理的异常：" + e.Exception);
+            if (echo is null) MessageBox.Show("出错了：" + e.Exception.Message, "Niko");
+            e.Handled = true;
+        };
         pet.Show();
-        return app.Run();
+        // NIKO_SNAPSHOTS=folder (debug only): a picture of Niko and the box shortly after each step starts.
+        if (debugScript is not null && Environment.GetEnvironmentVariable("NIKO_SNAPSHOTS") is { Length: > 0 } shots)
+        {
+            Directory.CreateDirectory(shots);
+            var n = 0;
+            DebugLog.Written += line =>
+            {
+                if (!line.Contains("执行 ")) return;
+                var name = Path.Combine(shots, $"{++n:D3}.png");
+                pet.Dispatcher.BeginInvoke(async () =>
+                {
+                    await Task.Delay(250);
+                    try { pet.Snapshot(name); } catch (Exception e) { DebugLog.Write("快照失败：" + e.Message); }
+                });
+            };
+        }
+        if (debugScript is not null)
+            pet.Dispatcher.BeginInvoke(async () =>
+            {
+                var r = await pet.Perform(debugScript, ScriptSource.Debug, RunKind.Debug);
+                echo!.WriteLine($"结果：{r.Reason}");
+                foreach (var n in r.Notes) echo.WriteLine("互动记录：" + n);
+                if (!quitAfter) return;
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                pet.Close();
+            });
+        var code = app.Run();
+        echo?.Dispose();
+        return code;
+    }
+
+    /// <summary>A windowed program has no console of its own: write UTF-8 to the redirected stream.</summary>
+    static StreamWriter Console() => new(System.Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+
+    /// <summary>One Niko per data folder, so a test run with NIKO_DATA_DIR does not collide with the player's own.</summary>
+    static string MutexName()
+    {
+        if (Environment.GetEnvironmentVariable("NIKO_DATA_DIR") is not { Length: > 0 }) return "NikoDesktop.single";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(Settings.DataDir).ToLowerInvariant()));
+        return "NikoDesktop.single." + Convert.ToHexString(hash, 0, 8);
     }
 
     static void Render(Settings settings, Assets assets, string output)
     {
         var dialog = new DialogWindow(settings, assets) { Left = -4000, Top = -4000 };
         dialog.OpenChat();
-        dialog.Say(new("pancakes", "你好呀！这是对话框的预览。要是现在有薄煎饼就好了。"));
+        dialog.Show("pancakes", "你好呀！这是对话框的预览。要是现在有薄煎饼就好了。");
         var frame = new DispatcherFrame();                      // let layout and the typewriter run
         var done = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         done.Tick += (_, _) => { done.Stop(); frame.Continue = false; };

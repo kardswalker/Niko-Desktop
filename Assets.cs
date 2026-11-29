@@ -15,6 +15,7 @@ public sealed class Assets
     readonly string dir;
     readonly BitmapSource[,] walk = new BitmapSource[4, 4];       // [direction, frame]
     readonly Dictionary<string, BitmapSource> faces = [];
+    readonly Dictionary<string, SoundPlayer?> sounds = [];
     readonly SoundPlayer? blip;
 
     public Assets(string gameDir)
@@ -31,26 +32,50 @@ public sealed class Assets
                 walk[row, col] = frame;
             }
         Face("normal");
-        var wav = Path.Combine(dir, "Audio", "SE", "text.wav");
-        if (File.Exists(wav)) { blip = new SoundPlayer(wav); blip.LoadAsync(); }
+        blip = Sound("text");
     }
 
     public static bool Valid(string gameDir) => File.Exists(Path.Combine(gameDir, "Graphics", "Characters", "niko.png"));
 
     public BitmapSource Walk(Direction d, int frame) => walk[(int)d, frame % 4];
 
+    /// <summary>A face image; unknown names and missing files show the normal face.</summary>
     public BitmapSource Face(string name)
     {
+        name = Faces.OrDefault(name);
         if (faces.TryGetValue(name, out var cached)) return cached;
-        var file = name switch { "normal" => "niko", "cat" => "niko_83c", _ => "niko_" + name };
-        if (name != "normal" && !File.Exists(Path.Combine(dir, "Graphics", "Faces", file + ".png"))) return Face("normal");
+        var file = Faces.File(name);
+        if (name != Faces.Default && !File.Exists(Path.Combine(dir, "Graphics", "Faces", file + ".png"))) return Face(Faces.Default);
         return faces[name] = Load($"Graphics/Faces/{file}.png");
     }
 
-    public void Blip()
+    public void Blip() => Play(blip);
+
+    /// <summary>Plays Audio/SE/&lt;name&gt;.wav. The name was checked by the parser (letters, digits, _ and -).</summary>
+    public bool PlaySound(string name)
     {
-        try { blip?.Play(); }
-        catch (Exception e) when (e is InvalidOperationException or IOException) { }   // a broken sound file must not stop the text
+        if (!ScriptParser.SoundName().IsMatch(name)) return false;
+        return Sound(name) is { } player && Play(player);
+    }
+
+    SoundPlayer? Sound(string name)
+    {
+        if (sounds.TryGetValue(name, out var cached)) return cached;
+        var wav = Path.Combine(dir, "Audio", "SE", name + ".wav");
+        SoundPlayer? player = null;
+        if (File.Exists(wav))
+        {
+            player = new SoundPlayer(wav);
+            try { player.LoadAsync(); } catch (Exception e) when (e is InvalidOperationException or IOException) { player = null; }
+        }
+        return sounds[name] = player;
+    }
+
+    static bool Play(SoundPlayer? player)
+    {
+        if (player is null) return false;
+        try { player.Play(); return true; }
+        catch (Exception e) when (e is InvalidOperationException or IOException or TimeoutException) { return false; }   // a broken sound file must not stop the text
     }
 
     BitmapSource Load(string relative)

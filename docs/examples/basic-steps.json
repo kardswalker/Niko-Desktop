@@ -1,0 +1,36 @@
+{
+  "v": 1,
+  "steps": [
+    { "face": "smile" },
+    { "say": "这是基础档的全部步骤。先换个表情。" },
+    { "say": { "text": "现在往左走一点。", "face": "speak" } },
+    { "move": "left" },
+    { "turn": "right" },
+    { "move": "right" },
+    { "move": { "x": 0.5, "y": 1 } },
+    { "move": "back" },
+    { "say": "接下来是七个小动作。" },
+    { "emote": "hop" },
+    { "emote": "hop_twice" },
+    { "emote": "shake" },
+    { "emote": "look_around" },
+    { "emote": "spin" },
+    { "emote": "step" },
+    { "emote": "nod" },
+    { "sound": "ding" },
+    { "sound": "no_such_sound" },
+    { "wait": 1 },
+    { "say": { "text": "要选一个吗？五秒内不选就算了。", "face": "what" } },
+    {
+      "choice": [
+        { "label": "好", "do": [ { "say": { "text": "好耶！", "face": "pancakes" } } ] },
+        { "label": "不用了", "do": [ { "say": "嗯，好的。" } ] }
+      ],
+      "timeout": 5,
+      "on_timeout": [ { "say": { "text": "那就不选了。", "face": "less_sad" } } ]
+    },
+    { "remember": "测试员看过基础档的演示" },
+    { "say": { "text": "演示结束，我先把对话框关上。", "face": "wtf" } },
+    { "close_dialog": true }
+  ]
+}
