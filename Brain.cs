@@ -166,9 +166,43 @@ public static partial class Brain
     /// </summary>
     public static string StripReplyFormat(string persona) => ReplyFormatSection().Replace(persona.Replace("\r\n", "\n"), "");
 
+    [GeneratedRegex(@"^## 语气示范[^\n]*\n(?:(?!## )[^\n]*(?:\n|$))*", RegexOptions.Multiline)]
+    private static partial Regex ToneSection();
+
+    /// <summary>
+    /// In a persona written before P1, the "## 语气示范" section shows answers as {"face": ..., "text": ..., "remember": ...}.
+    /// For the prompt only, those lines become plain dialogue like the shipped persona ("Niko（smile）：……"); remember is
+    /// dropped, and a JSON-looking line that cannot be read is left out. Other sections and other lines stay as they are.
+    /// </summary>
+    public static string RewriteOldExamples(string persona) => ToneSection().Replace(persona.Replace("\r\n", "\n"), m =>
+    {
+        var lines = new List<string>();
+        foreach (var line in m.Value.Split('\n'))
+        {
+            var t = line.Trim();
+            if (!t.StartsWith('{')) { lines.Add(line); continue; }
+            try
+            {
+                using var doc = JsonDocument.Parse(t);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+                    && text.GetString()!.Trim().Length > 0)
+                {
+                    var face = root.TryGetProperty("face", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
+                    lines.Add($"Niko（{Faces.OrDefault(face)}）：{text.GetString()!.Trim()}");
+                }
+            }
+            catch (JsonException) { }   // unreadable example: left out
+        }
+        return string.Join("\n", lines);
+    });
+
+    /// <summary>The persona as it goes into the prompt: old reply format removed, old examples rewritten (§6.10).</summary>
+    public static string PreparePersona(string persona) => RewriteOldExamples(StripReplyFormat(persona));
+
     public static string SystemPrompt(Settings s, Memory m, string format)
     {
-        var b = new StringBuilder(StripReplyFormat(File.ReadAllText(PersonaPath)).TrimEnd());
+        var b = new StringBuilder(PreparePersona(File.ReadAllText(PersonaPath)).TrimEnd());
         b.Append("\n\n").Append(format.TrimEnd()).Append('\n');
         b.Append($"\n## 现在\n时间：{DateTime.Now:yyyy-MM-dd dddd HH:mm}\n");
         if (s.PlayerName.Length > 0) b.Append($"玩家的名字：{s.PlayerName}\n");

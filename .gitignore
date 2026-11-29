@@ -5,6 +5,8 @@ dist/
 
 # IDE
 .vs/
+# Claude Code local data, including worktrees under .claude/worktrees/
+.claude/
 .vscode/
 .idea/
 *.user

@@ -132,6 +132,40 @@ public class PersonaTests
     [Fact]
     public void NoSectionNoChange() => Assert.Equal("# a\n## b\nc\n", Brain.StripReplyFormat("# a\n## b\nc\n"));
 
+    const string OldTone = "## 性格\n- 好奇\n\n## 语气示范（只学语气，不要照抄）\n玩家：你在干嘛？\n{\"face\": \"normal\", \"text\": \"我在看小方块。\", \"remember\": \"\"}\n"
+        + "玩家：我考试没考好。\n{\"face\": \"eyeclosed\", \"text\": \"噢... 那一定不好受。\", \"remember\": \"玩家考试没考好\"}\n"
+        + "玩家：坏的\n{\"face\": \"smile\", \"text\": 没引号}\n玩家：未知表情\n{\"face\": \"grin\", \"text\": \"嘿\"}\n\n## 规则\n- 适合孩子\n{\"face\": \"smile\", \"text\": \"别处的不动\"}\n";
+
+    [Fact]
+    public void OldToneExamplesRewritten() => Assert.Equal(
+        "## 性格\n- 好奇\n\n## 语气示范（只学语气，不要照抄）\n玩家：你在干嘛？\nNiko（normal）：我在看小方块。\n"
+        + "玩家：我考试没考好。\nNiko（eyeclosed）：噢... 那一定不好受。\n玩家：坏的\n玩家：未知表情\nNiko（normal）：嘿\n\n## 规则\n- 适合孩子\n{\"face\": \"smile\", \"text\": \"别处的不动\"}\n",
+        Brain.RewriteOldExamples(OldTone));
+
+    [Fact]
+    public void OldPersonaFromMainIsFullyConverted()
+    {
+        var old = OldTone + "\n## 回复格式\n只输出一个 JSON 对象：\n{\"face\": \"表情名\", \"text\": \"Niko 说的话\", \"remember\": \"\"}\n";
+        var prepared = Brain.PreparePersona(old.Replace("\n", "\r\n"));
+        Assert.DoesNotContain("remember", prepared);
+        Assert.DoesNotContain("## 回复格式", prepared);
+        Assert.Contains("Niko（eyeclosed）：噢... 那一定不好受。", prepared);
+    }
+
+    [Fact]
+    public void ShippedPersonaUnchanged()
+    {
+        var dir = new System.IO.DirectoryInfo(AppContext.BaseDirectory);
+        while (!System.IO.File.Exists(System.IO.Path.Combine(dir!.FullName, "NikoDesktop.csproj"))) dir = dir.Parent;
+        var shipped = System.IO.File.ReadAllText(System.IO.Path.Combine(dir.FullName, "persona.md")).Replace("\r\n", "\n");
+        Assert.Contains("## 语气示范", shipped);
+        Assert.Equal(shipped, Brain.PreparePersona(shipped));
+    }
+
+    [Fact]
+    public void PersonaWithoutToneSectionUnchanged() =>
+        Assert.Equal("# a\n## 性格\n{\"face\": \"smile\", \"text\": \"x\"}\n", Brain.RewriteOldExamples("# a\n## 性格\n{\"face\": \"smile\", \"text\": \"x\"}\n"));
+
     [Fact]
     public void OtherSectionsUntouched() => Assert.Contains("## 回复格式的历史", Brain.StripReplyFormat("## 回复格式的历史\nx\n") + "## 回复格式的历史");
 }
