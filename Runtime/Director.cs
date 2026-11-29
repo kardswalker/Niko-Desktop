@@ -32,10 +32,17 @@ public sealed class Director
     /// <summary>The player's name for <c>user.name</c>.</summary>
     public Func<string> UserName { get; set; } = () => "";
     public Func<DateTime> Clock { get; set; } = () => DateTime.Now;
+    /// <summary>The sandbox <c>compute</c> runs in (tests use their own).</summary>
+    public Func<Sandbox> Sandbox { get; set; } = () => NikoDesktop.Sandbox.Default;
+    /// <summary>The current tier, for checking the steps a compute returns (docs/p2-design.md §3.7).</summary>
+    public Func<Tier> Tier { get; set; } = () => NikoDesktop.Tier.Full;
 
     public bool IsRunning => current is not null;
     public ScriptSource? CurrentSource => current?.Source;
     public RunKind? CurrentKind => current?.Kind;
+
+    /// <summary>For tests: sees every value written by <c>into</c> after a step.</summary>
+    internal Action<string, object?>? Observe { get; set; }
 
     /// <summary>For tests: added to the measured run time of the next runs.</summary>
     internal TimeSpan TimeOffset { get; set; }
@@ -105,7 +112,7 @@ public sealed class Director
     ExprEnv Env(ExecContext ctx) => new(ctx.Vars, ctx.Session.Values, Clock(), UserName());
 
     /// <summary><paramref name="tail"/>: nothing runs after this block, so its last <c>say</c> stays on screen.</summary>
-    async Task Block(IReadOnlyList<Step> steps, ExecContext ctx, bool tail, CancellationToken ct)
+    async Task Block(IReadOnlyList<Step> steps, ExecContext ctx, bool tail, CancellationToken ct, int depth = 1)
     {
         for (var i = 0; i < steps.Count; i++)
         {
@@ -121,18 +128,22 @@ public sealed class Director
             if (ctx.Source == ScriptSource.Debug) DebugLog.Write($"执行 {step.Path} {step.Name}");
 
             StepResult result;
-            try { result = await Execute(step, ctx, tail && i == steps.Count - 1, ct); }
+            try { result = await Execute(step, ctx, tail && i == steps.Count - 1, depth, ct); }
             catch (Exception e) when (e is not (Stop or LimitExceeded) && !(e is OperationCanceledException && ct.IsCancellationRequested))
             {
                 DebugLog.Write($"{step.Path} ({step.Name}) 出错：{e.Message}");
                 result = StepResult.Fail(StepCodes.Failed, e.Message);
             }
             if (!result.Ok) DebugLog.Write($"{step.Path} ({step.Name}) 结果：{result.Code} {result.Message}");
-            if (step.Into is { } into && step.HasValue) ctx.Vars[into] = result.Value;
+            if (step.Into is { } into && step.HasValue && !result.IntoDone)
+            {
+                ctx.Vars[into] = result.Value;
+                Observe?.Invoke(into, result.Value);
+            }
         }
     }
 
-    async Task<StepResult> Execute(Step step, ExecContext ctx, bool last, CancellationToken ct)
+    async Task<StepResult> Execute(Step step, ExecContext ctx, bool last, int depth, CancellationToken ct)
     {
         switch (step)
         {
@@ -183,8 +194,8 @@ public sealed class Director
                 var picked = await ctx.WaitingForUser(() => dialog.ChoiceAsync(labels, TimeSpan.FromSeconds(c.Timeout), ct));
                 ctx.Notes.Add(InteractionNotes.Choice(ctx.LastSaid, labels, picked));
                 if (step.Into is { } into) ctx.Vars[into] = picked;    // visible to the chosen branch
-                if (picked >= 0 && picked < c.Options.Count) await Block(c.Options[picked].Do, ctx, last, ct);
-                else if (c.OnTimeout is { } onTimeout) await Block(onTimeout, ctx, last, ct);
+                if (picked >= 0 && picked < c.Options.Count) await Block(c.Options[picked].Do, ctx, last, ct, depth + 1);
+                else if (c.OnTimeout is { } onTimeout) await Block(onTimeout, ctx, last, ct, depth + 1);
                 else throw new Stop(EndReason.TimedOut);
                 return picked >= 0 ? StepResult.Success(picked) : new StepResult(false, StepCodes.Timeout, -1);
             }
@@ -200,12 +211,12 @@ public sealed class Director
             }
 
             case IfStep i:
-                if (Expressions.Condition(i.Condition, Env(ctx))) await Block(i.Then, ctx, last, ct);
-                else if (i.Else is { } other) await Block(other, ctx, last, ct);
+                if (Expressions.Condition(i.Condition, Env(ctx))) await Block(i.Then, ctx, last, ct, depth + 1);
+                else if (i.Else is { } other) await Block(other, ctx, last, ct, depth + 1);
                 return StepResult.Success();
 
             case RepeatStep r:
-                for (var n = 0; n < r.Count; n++) await Block(r.Do, ctx, last && n == r.Count - 1, ct);
+                for (var n = 0; n < r.Count; n++) await Block(r.Do, ctx, last && n == r.Count - 1, ct, depth + 1);
                 return StepResult.Success();
 
             case StopStep:
@@ -226,9 +237,62 @@ public sealed class Director
             case AiSayStep ai:
                 return await AiSay(ai, ctx, last, ct);
 
+            case ComputeStep c:
+                return await Compute(c, ctx, last, depth, ct);
+
             default:
                 return StepResult.Fail(StepCodes.InvalidArguments, $"不认识的步骤 {step.Name}");
         }
+    }
+
+    /// <summary>
+    /// docs/p2-design.md §7.1: run the code on the thread pool with a snapshot of the environment; insert returned steps
+    /// after checking them; failures go to the interaction notes and into <c>into</c>, without stopping the script.
+    /// </summary>
+    async Task<StepResult> Compute(ComputeStep c, ExecContext ctx, bool last, int depth, CancellationToken ct)
+    {
+        var env = new ExprEnv(new Dictionary<string, object?>(ctx.Vars), new Dictionary<string, object?>(ctx.Session.Values), Clock(), UserName());
+        var tainted = env.Vars.Values.Any(v => v is ITainted) || env.Session.Values.Any(v => v is ITainted);
+        var r = await SandboxEngine.RunAsync(Sandbox(), c.Code, env, ct);
+        DebugLog.Write($"compute {c.Path}：{r.KindName}（{r.Elapsed.TotalMilliseconds:0} ms）{(r.Message is { } m ? " " + m : "")}");
+        if (r.Log.Length > 0) DebugLog.Write($"compute {c.Path} log：{r.Log}{(r.LogTruncated ? "（已截断）" : "")}");
+        if (r.Kind == ComputeKind.Aborted)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new OperationCanceledException(ct);
+        }
+
+        if (r.Ok && r.Steps is { } array)
+        {
+            var (steps, diagnostics) = ScriptParser.ParseSteps(array.ToJsonString(), $"{c.Path}.steps");
+            var errors = diagnostics.Concat(ScriptValidator.ValidateReturned(steps, Tier(), depth, $"{c.Path}.steps"))
+                .Where(d => d.Severity == Severity.Error).ToList();
+            if (errors.Count > 0)
+            {
+                var message = string.Join("；", errors.Take(3).Select(d => d.ToString()));
+                DebugLog.Write($"compute {c.Path} 返回的步骤没有通过检查：{message}");
+                r = ComputeResult.Fail(ComputeKind.InvalidOutput, "返回的步骤没有通过检查：" + message, r.Log, r.LogTruncated, r.Elapsed);
+                Note(ctx, InteractionNotes.ComputeSteps(message));
+                return new StepResult(false, StepCodes.Failed, r.FailureObject(), r.Message);
+            }
+            if (c.Into is { } into) ctx.Vars[into] = null;
+            await Block(steps, ctx, last, ct, depth);   // the returned steps may write variables of their own
+            return StepResult.Success(null) with { IntoDone = true };
+        }
+        if (!r.Ok)
+        {
+            Note(ctx, InteractionNotes.Compute(r.KindName, r.Message ?? ""));
+            return new StepResult(false, r.Kind == ComputeKind.Timeout ? StepCodes.Timeout : StepCodes.Failed, r.FailureObject(), r.Message);
+        }
+        return StepResult.Success(tainted && r.Value is not null ? new Tainted<object?>(r.Value) : r.Value);
+    }
+
+    /// <summary>At most two compute failures are noted per script (§7.2).</summary>
+    static void Note(ExecContext ctx, string note)
+    {
+        if (ctx.ComputeNotes >= ExecContext.MaxComputeNotes) return;
+        ctx.ComputeNotes++;
+        ctx.Notes.Add(note);
     }
 
     async Task Say(string text, string? face, ExecContext ctx, bool last, CancellationToken ct)

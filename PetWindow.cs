@@ -61,7 +61,7 @@ public sealed class PetWindow : Window, IPetStage
         BuildMenu();
 
         dialogStage = new DialogStage(() => dialog, Dialog, settings, () => this.assets);
-        director = new Director(this, dialogStage, AiSay, Memory.Remember) { UserName = () => settings.PlayerName };
+        director = new Director(this, dialogStage, AiSay, Memory.Remember) { UserName = () => settings.PlayerName, Tier = () => settings.EffectiveTier };
 
         var area = SystemParameters.WorkArea;
         x = Left = area.Right - Width - 120;

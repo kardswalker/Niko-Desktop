@@ -15,6 +15,7 @@ public static class App
     {
         var settings = Settings.Load();
         Expressions.Log = DebugLog.Write;
+        SandboxEngine.Log = DebugLog.Write;
         if (Environment.GetEnvironmentVariable("NIKO_DEBUG") is "1") DebugLog.FilePath = Path.Combine(Settings.DataDir, "debug.log");
 
         // --ask "text" [--show-prompt]: one question without any window; prints the script and its diagnostics.
@@ -95,6 +96,9 @@ public static class App
         Task.Run(() =>
         {
             Expressions.WarmUp();
+            try { _ = Sandbox.Default; }                 // creates the layout and removes temporary files left by a crash
+            catch (Exception e) { DebugLog.Write("沙箱不能使用：" + e.Message); }
+            SandboxEngine.WarmUp();
             _ = BuiltinScripts.Current;      // validates every built-in script once; bad entries are dropped and logged
         });
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };

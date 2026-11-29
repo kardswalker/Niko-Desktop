@@ -8,6 +8,9 @@ public static class StepCodes
 
 public sealed record StepResult(bool Ok, string? Code, object? Value, string? Message = null)
 {
+    /// <summary>The step already wrote its <c>into</c> itself (a compute whose returned steps ran), so it is not written again.</summary>
+    public bool IntoDone { get; init; }
+
     public static StepResult Success(object? value = null) => new(true, null, value);
     public static StepResult Fail(string code, string? message = null) => new(false, code, null, message);
 

@@ -10,9 +10,17 @@ using Jint.Runtime;
 
 namespace NikoDesktop;
 
-/// <summary>Text the player typed. It works like a plain string but is marked when handed back to the model (§4.6).</summary>
-public sealed record Tainted<T>(T Value)
+/// <summary>A value marked as coming from outside (the player, or a compute that saw such values).</summary>
+public interface ITainted
 {
+    object? Inner { get; }
+}
+
+/// <summary>Text the player typed. It works like a plain string but is marked when handed back to the model (§4.6).</summary>
+public sealed record Tainted<T>(T Value) : ITainted
+{
+    public object? Inner => Value;
+
     public override string ToString() => Value?.ToString() ?? "";
 }
 
@@ -271,6 +279,7 @@ public static class Expressions
     public static JsonNode? Node(object? value) => value switch
     {
         null => null,
+        ITainted t => Node(t.Inner),
         JsonNode n => n.DeepClone(),
         JsonElement e => JsonNode.Parse(e.GetRawText()),
         string s => JsonValue.Create(s),

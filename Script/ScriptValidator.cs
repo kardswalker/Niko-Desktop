@@ -3,16 +3,33 @@ namespace NikoDesktop;
 /// <summary>Tier, source and static limits (§3.7, §4.3). Built-in and debug scripts are checked as full tier.</summary>
 public static class ScriptValidator
 {
-    public const int MaxSteps = 64, MaxDepth = 4;
+    public const int MaxSteps = 64, MaxDepth = 4, MaxReturnedSteps = 32;
 
-    public static IReadOnlyList<Diagnostic> Validate(Script script, Tier tier, ScriptSource source)
+    public static IReadOnlyList<Diagnostic> Validate(Script script, Tier tier, ScriptSource source) =>
+        Validate(script.Steps, tier, source, 1, MaxSteps, "steps").Items;
+
+    /// <summary>
+    /// The steps a compute returned (docs/p2-design.md §3.7): checked as if the model wrote them, in the current tier;
+    /// no compute (and no ai_say, as for any model script), at most 32 steps, and their depth counts from the depth of the
+    /// compute step (<paramref name="depth"/>, top level = 1), still at most 4 in total.
+    /// </summary>
+    public static IReadOnlyList<Diagnostic> ValidateReturned(IReadOnlyList<Step> steps, Tier tier, int depth, string path)
+    {
+        var bag = Validate(steps, tier, ScriptSource.Model, depth, MaxReturnedSteps, path);
+        foreach (var (step, _) in ScriptWalk.All(steps))
+            if (step is ComputeStep)
+                bag.Error("compute.nested", step.Path, "compute 返回的步骤里不能再有 \"compute\"。");
+        return bag.Items;
+    }
+
+    static DiagnosticBag Validate(IReadOnlyList<Step> steps, Tier tier, ScriptSource source, int depth, int maxSteps, string path)
     {
         var bag = new DiagnosticBag();
         if (source != ScriptSource.Model) tier = Tier.Full;
-        var all = ScriptWalk.All(script.Steps).ToList();
+        var all = ScriptWalk.All(steps, depth).ToList();
 
-        if (all.Count > MaxSteps)
-            bag.Error("limit.steps", "steps", $"步骤太多：一共 {all.Count} 步（含嵌套），最多 {MaxSteps} 步。");
+        if (all.Count > maxSteps)
+            bag.Error("limit.steps", path, $"步骤太多：一共 {all.Count} 步（含嵌套），最多 {maxSteps} 步。");
         if (all.FirstOrDefault(x => x.Depth > MaxDepth) is { Step: { } deep })
             bag.Error("limit.depth", deep.Path, $"嵌套太深：最多 {MaxDepth} 层。");
 
@@ -23,9 +40,9 @@ public static class ScriptValidator
                 if (step.When is not null) bag.Error("tier.expression", $"{step.Path}.when", "当前模型能力是基础档，不能使用 \"when\"。");
                 if (step is IfStep) bag.Error("tier.expression", step.Path, "当前模型能力是基础档，不能使用 \"if\"。");
                 if (StepNames.FullOnly.Contains(step.Name)) bag.Error("tier.step", step.Path, $"当前模型能力是基础档，不能使用 \"{step.Name}\"。");
-                foreach (var (path, text) in Texts(step))
+                foreach (var (p, text) in Texts(step))
                     if (Interpolation.HasExpressions(text))
-                        bag.Error("tier.expression", path, "当前模型能力是基础档，不能使用 ${} 插值。");
+                        bag.Error("tier.expression", p, "当前模型能力是基础档，不能使用 ${} 插值。");
             }
             if (step is AiSayStep && source == ScriptSource.Model)
                 bag.Error("source.ai_say", step.Path, "\"ai_say\" 只能用在内置脚本里，请直接用 \"say\" 写出台词。");
@@ -36,15 +53,16 @@ public static class ScriptValidator
             {
                 if (step.When is { } w) Check(bag, $"{step.Path}.when", w);
                 if (step is IfStep i) Check(bag, $"{step.Path}.if", i.Condition);
-                foreach (var (path, text) in Texts(step)) CheckTemplate(bag, path, text);
+                foreach (var (p, text) in Texts(step)) CheckTemplate(bag, p, text);
+                if (step is ComputeStep c && SandboxEngine.Check(c.Code) is { } d) bag.Add(d with { Path = $"{c.Path}.compute" });
             }
         }
 
-        Unreachable(bag, script.Steps);
+        Unreachable(bag, steps);
         foreach (var (step, _) in all)
             foreach (var (_, block) in step.Blocks())
                 Unreachable(bag, block);
-        return bag.Items;
+        return bag;
     }
 
     static void Unreachable(DiagnosticBag bag, IReadOnlyList<Step> block)

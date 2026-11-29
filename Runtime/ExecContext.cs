@@ -28,7 +28,7 @@ public sealed class SessionState
 /// <summary>Everything one run needs: locals, the session, the source and the guard counters (§5.3, §5.8).</summary>
 public sealed class ExecContext(ScriptSource source, SessionState session)
 {
-    public const int MaxRuntimeSteps = 200, MaxAiSay = 3;
+    public const int MaxRuntimeSteps = 200, MaxAiSay = 3, MaxComputeNotes = 2;
     public static readonly TimeSpan MaxRuntime = TimeSpan.FromSeconds(120);
 
     public ScriptSource Source { get; } = source;
@@ -38,6 +38,8 @@ public sealed class ExecContext(ScriptSource source, SessionState session)
     public Dictionary<string, AiSayResult> AiSayCache { get; } = [];
     public int StepsRun { get; set; }
     public int AiSayCalls { get; set; }
+    /// <summary>Compute failures noted so far in this run (§7.2 of p2-design.md).</summary>
+    public int ComputeNotes { get; set; }
     /// <summary>The face the next <c>say</c> without a face uses.</summary>
     public string? Face { get; set; }
     /// <summary>The last line said, used as the question when a choice follows.</summary>

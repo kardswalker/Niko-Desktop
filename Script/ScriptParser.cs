@@ -73,6 +73,18 @@ public static partial class ScriptParser
         }
     }
 
+    /// <summary>
+    /// The steps a compute returned (§3.7): a JSON array parsed as a block whose paths start with <paramref name="path"/>
+    /// (e.g. "steps[2].steps"). Validation is separate, see <see cref="ScriptValidator.ValidateReturned"/>.
+    /// </summary>
+    public static (IReadOnlyList<Step> Steps, IReadOnlyList<Diagnostic> Diagnostics) ParseSteps(string jsonArray, string path)
+    {
+        var bag = new DiagnosticBag();
+        using var doc = JsonDocument.Parse(jsonArray, Options);
+        var steps = new Reader(bag).Block(doc.RootElement, path);
+        return (steps, bag.Items);
+    }
+
     /// <summary>Text length as people count it: one per character, surrogate pairs counted once.</summary>
     public static int Length(string s) => s.EnumerateRunes().Count();
 
@@ -159,6 +171,7 @@ public static partial class ScriptParser
                 "close_dialog" => True(v, a) ? new CloseDialogStep(path, when, into) : null,
                 "set_session" => SetSession(v, path, a, when, into),
                 "ai_say" => AiSay(v, path, a, when, into),
+                "compute" => Code(v, a) is { } code ? new ComputeStep(path, when, into, code) : null,
                 _ => null,
             };
         }
@@ -290,6 +303,18 @@ public static partial class ScriptParser
             if (v.TryGetProperty("face", out var fe) && fe.ValueKind != JsonValueKind.Null)
                 face = Text(fe, $"{a}.face", "表情名", 1, 32) is { } fn ? Face(fn, $"{a}.face") : null;
             return hint is null || fallback is null ? null : new AiSayStep(path, when, into, hint, fallback, face);
+        }
+
+        string? Code(JsonElement v, string a)
+        {
+            if (v.ValueKind != JsonValueKind.String) { bag.Error("arg.type", a, "\"compute\" 必须是一段 JavaScript 代码字符串（函数体）。"); return null; }
+            var code = v.GetString()!;
+            if (code.Trim().Length == 0 || code.Length > SandboxEngine.MaxCodeLength)
+            {
+                bag.Error("arg.range", a, $"compute 的代码长度必须在 1 到 {SandboxEngine.MaxCodeLength} 个字符之间，现在是 {code.Length}。");
+                return null;
+            }
+            return code;
         }
 
         // ---- arguments

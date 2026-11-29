@@ -89,6 +89,10 @@ public sealed record CloseDialogStep(string Path, string? When, string? Into) : 
 public sealed record SetSessionStep(string Path, string? When, string? Into, string Key, JsonElement Value) : Step(Path, When, Into)
 { public override string Name => "set_session"; }
 
+/// <summary>A function body of JavaScript run in the sandbox (docs/p2-design.md §3).</summary>
+public sealed record ComputeStep(string Path, string? When, string? Into, string Code) : Step(Path, When, Into)
+{ public override string Name => "compute"; public override bool HasValue => true; }
+
 public sealed record AiSayStep(string Path, string? When, string? Into, string Hint, string Fallback, string? Face) : Step(Path, When, Into)
 { public override string Name => "ai_say"; }
 
@@ -104,9 +108,9 @@ public enum Tier { Basic, Full }
 public static class StepNames
 {
     public static readonly string[] All =
-        ["say", "face", "move", "turn", "emote", "sound", "wait", "wait_for", "choice", "ask", "if", "repeat", "stop", "close_dialog", "set_session", "remember", "ai_say"];
+        ["say", "face", "move", "turn", "emote", "sound", "wait", "wait_for", "choice", "ask", "if", "repeat", "stop", "close_dialog", "set_session", "remember", "ai_say", "compute"];
     /// <summary>Steps that only the full tier may use (`if` is reported as an expression, see §4.2).</summary>
-    public static readonly string[] FullOnly = ["ask", "wait_for", "repeat", "set_session"];
+    public static readonly string[] FullOnly = ["ask", "wait_for", "repeat", "set_session", "compute"];
     public static readonly string[] MoveTargets = ["left", "right", "left_edge", "right_edge", "center", "back"];
     public static readonly string[] Emotes = ["hop", "hop_twice", "shake", "look_around", "spin", "step", "nod"];
     /// <summary>The sound effects the prompt recommends; any .wav in Audio/SE may be named.</summary>

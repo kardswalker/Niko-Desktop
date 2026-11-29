@@ -31,6 +31,20 @@ public sealed class InteractionNotes
         ? $"（你问“{prompt}”，玩家输入（原文）：{a.Value}）"
         : $"（你问“{prompt}”，玩家没有回答。）";
 
+    public const int MaxComputeNote = 200;
+
+    /// <summary>“（你的 compute 出错了：timeout，执行超过 2 秒。）”, at most 200 characters (p2-design.md §7.2).</summary>
+    public static string Compute(string kind, string message) => Cap($"（你的 compute 出错了：{kind}，{message.TrimEnd('。')}。）");
+
+    /// <summary>“（你的 compute 返回的步骤没有通过检查：……）”</summary>
+    public static string ComputeSteps(string diagnostics) => Cap($"（你的 compute 返回的步骤没有通过检查：{diagnostics.TrimEnd('。')}。）");
+
+    static string Cap(string note)
+    {
+        if (note.Length <= MaxComputeNote) return note;
+        return note[..(MaxComputeNote - 3)] + "…。）";
+    }
+
     /// <summary>The user message as sent to the model: the notes, then what the player said.</summary>
     public static string Compose(IReadOnlyList<string> notes, string message) =>
         notes.Count == 0 ? message : string.Join("\n", notes) + "\n" + message;
