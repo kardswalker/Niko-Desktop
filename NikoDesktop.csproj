@@ -10,6 +10,13 @@
     <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The test project and local worktrees live below this folder but are not part of the program. -->
+    <Compile Remove="NikoDesktop.Tests/**;.claude/**" />
+    <None Remove="NikoDesktop.Tests/**;.claude/**" />
+    <EmbeddedResource Remove="NikoDesktop.Tests/**;.claude/**" />
+    <Page Remove="NikoDesktop.Tests/**;.claude/**" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Anthropic" Version="13.3.0" />
   </ItemGroup>
   <ItemGroup>
