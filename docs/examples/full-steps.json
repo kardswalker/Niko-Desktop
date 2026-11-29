@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "steps": [
+    { "set_session": { "key": "visits", "value": 1 } },
+    { "if": "now.hour < 12",
+      "then": [ { "say": { "text": "早上好，${user.name}！", "face": "smile" } } ],
+      "else": [ { "say": { "text": "你好，${user.name}！现在是 ${now.hour} 点。", "face": "smile" } } ] },
+    { "repeat": 2, "do": [ { "emote": "hop" } ] },
+    { "ai_say": { "hint": "说一句想吃薄煎饼的话", "fallback": "要是有薄煎饼就好了。", "face": "pancakes" } },
+    { "say": "点我一下试试？" },
+    { "wait_for": "click", "timeout": 5, "into": "clicked" },
+    { "say": { "text": "被点到了！", "face": "pancakes" }, "when": "vars.clicked" },
+    { "say": { "text": "没点吗？好吧。", "face": "less_sad" }, "when": "!vars.clicked" },
+    { "say": "要不要选一个？" },
+    { "choice": [ { "label": "要", "do": [ { "emote": "nod" } ] }, { "label": "不要" } ], "timeout": 5, "into": "pick",
+      "on_timeout": [ { "say": "那就算了。" } ] },
+    { "say": { "text": "选择结果：${vars.pick}，会话里记着 ${session.visits}。", "face": "normal" } }
+  ]
+}

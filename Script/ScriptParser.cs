@@ -117,7 +117,8 @@ public static partial class ScriptParser
             }
             if (names.Count > 1)
             {
-                bag.Error("step.ambiguous", path, $"一个步骤只能有一个步骤名，这里有 {string.Join("、", names)}。请拆成多个步骤。");
+                var hint = names.Contains("say") && names.Contains("face") ? "要给台词指定表情，请写成 {\"say\": {\"text\": \"...\", \"face\": \"...\"}}。" : "请拆成多个步骤。";
+                bag.Error("step.ambiguous", path, $"一个步骤只能有一个步骤名，这里有 {string.Join("、", names)}。{hint}");
                 return null;
             }
             var name = names[0];

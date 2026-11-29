@@ -82,6 +82,7 @@ public sealed class PetWindow : Window, IPetStage
     public async Task<RunResult> Perform(Script script, ScriptSource source, RunKind kind, CancellationToken ct = default)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, life.Token);
+        DebugLog.Write($"开始脚本（{kind}）：{ScriptJson.Write(script)}");
         var r = await director.RunAsync(script, source, session, linked.Token, kind);
         DebugLog.Write($"脚本结束（{kind}）：{r.Reason}{(r.Detail is null ? "" : " " + r.Detail)}");
         return r;
@@ -178,7 +179,7 @@ public sealed class PetWindow : Window, IPetStage
         Follow();
         // §5.4: a greeting replaces idle talk; during a reply or another greeting the box only switches to chat mode.
         if (director.CurrentKind == RunKind.Idle || (!director.IsRunning && fresh))
-            _ = Perform(BuiltinScripts.Greeting(settings.PlayerName), ScriptSource.Builtin, RunKind.Greeting, d.Life);
+            _ = Perform(BuiltinScripts.Greeting(), ScriptSource.Builtin, RunKind.Greeting, d.Life);
     }
 
     /// <summary>The player sent a line: ask for a script, then perform it.</summary>

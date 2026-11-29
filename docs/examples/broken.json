@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "steps": [
+    { "say": "" },
+    { "say": "你好", "face": "smile" },
+    { "move": "up" },
+    { "emote": "dance" },
+    { "choice": [ { "label": "只有一个选项" } ] },
+    { "wait": 99 },
+    { "sound": "../../secret.wav" },
+    { "if": "vars.x = 1", "then": [ { "say": "${new Date()}" } ] },
+    { "ai_say": { "hint": "随便说点什么", "fallback": "嗯" } },
+    { "say": "a", "face": "smile", "ask": "?" },
+    { "jump": true },
+    { "stop": true },
+    { "say": "不会被执行" }
+  ]
+}

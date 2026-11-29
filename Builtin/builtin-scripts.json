@@ -1,0 +1,70 @@
+{
+  "v": 1,
+  "groups": {
+    "offline_reply": [
+      { "match": ["煎饼", "松饼", "pancake"], "script": { "v": 1, "steps": [
+        { "emote": "hop" },
+        { "say": { "text": "薄煎饼！你也喜欢吗？", "face": "pancakes" } }
+      ] } },
+      { "match": ["你好", "嗨", "hello"], "script": { "v": 1, "steps": [
+        { "emote": "nod" },
+        { "say": { "text": "噢！你好。我们又见面了。", "face": "smile" } }
+      ] } },
+      { "match": ["晚安", "再见", "拜拜"], "script": { "v": 1, "steps": [
+        { "say": { "text": "嗯，晚安。做个好梦。", "face": "smile" } }
+      ] } },
+      { "match": ["难过", "伤心", "累"], "script": { "v": 1, "steps": [
+        { "say": { "text": "噢... 那先歇一会儿吧。我在这里陪你。", "face": "less_sad" } }
+      ] } },
+      { "match": ["喵", "猫"], "script": { "v": 1, "steps": [
+        { "emote": "shake" },
+        { "say": { "text": "我不是猫！", "face": "upset" } }
+      ] } },
+      { "match": [], "script": { "v": 1, "steps": [
+        { "say": { "text": "嗯... 我现在还听不太懂。接上 AI 以后应该就可以了。", "face": "what" } }
+      ] } },
+      { "match": [], "script": { "v": 1, "steps": [
+        { "emote": "look_around" },
+        { "say": { "text": "那个... 你能在设置里帮我接上 AI 吗？", "face": "huh" } }
+      ] } },
+      { "match": [], "script": { "v": 1, "steps": [
+        { "say": { "text": "嗯，我在听。", "face": "smile" } }
+      ] } }
+    ],
+    "idle": [
+      { "script": { "v": 1, "steps": [
+        { "say": { "text": "*哈欠*... 有点困了。", "face": "yawn" } }
+      ] } },
+      { "script": { "v": 1, "steps": [
+        { "emote": "step" },
+        { "say": { "text": "这里的地面好平。村子里可没有这样的路。", "face": "smile" } }
+      ] } },
+      { "script": { "v": 1, "steps": [
+        { "emote": "look_around" },
+        { "say": { "text": "等等，那些小方块是做什么用的？", "face": "huh" } }
+      ] } },
+      { "script": { "v": 1, "steps": [
+        { "say": { "text": "不知道这里... 有没有薄煎饼。", "face": "pancakes" } }
+      ] } },
+      { "script": { "v": 1, "steps": [
+        { "turn": "up" },
+        { "wait": 0.6 },
+        { "turn": "down" },
+        { "say": { "text": "你还在忙吗？记得喝点水。", "face": "normal" } }
+      ] } }
+    ],
+    "greeting": [
+      { "script": { "v": 1, "steps": [
+        { "if": "user.name !== ''",
+          "then": [ { "say": { "text": "噢！${user.name}。怎么了？", "face": "smile" } } ],
+          "else": [ { "say": { "text": "噢！怎么了？", "face": "smile" } } ] }
+      ] } },
+      { "script": { "v": 1, "steps": [
+        { "emote": "hop" },
+        { "if": "user.name !== ''",
+          "then": [ { "say": { "text": "啊，${user.name}！你找我吗？", "face": "speak" } } ],
+          "else": [ { "say": { "text": "啊！你找我吗？", "face": "speak" } } ] }
+      ] } }
+    ]
+  }
+}

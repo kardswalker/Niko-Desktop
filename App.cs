@@ -41,6 +41,21 @@ public static class App
             catch (Exception e) { stdout.WriteLine("error: " + e.Message); return 1; }
         }
 
+        // --validate file.json [basic|full]: check a script as if a model wrote it; exit code 0 means no errors.
+        if (args is ["--validate", var validateFile, ..])
+        {
+            using var stdout = Console();
+            var tier = args.Length > 2 && args[2].Equals("basic", StringComparison.OrdinalIgnoreCase) ? Tier.Basic : Tier.Full;
+            string json;
+            try { json = File.ReadAllText(validateFile); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { stdout.WriteLine("error: " + e.Message); return 2; }
+            var r = ScriptParser.ParseAndValidate(json, tier, ScriptSource.Model);
+            foreach (var d in r.Diagnostics) stdout.WriteLine(d.Display);
+            var errors = r.Diagnostics.Count(d => d.Severity == Severity.Error);
+            stdout.WriteLine(errors == 0 ? $"没有错误（{(tier == Tier.Full ? "完整" : "基础")}档）。" : $"{errors} 个错误。");
+            return errors == 0 ? 0 : 1;
+        }
+
         // --run-script file.json [--quit]: start Niko and perform the script at once (debug source, ai_say allowed).
         // --quit (for automated checks) exits a few seconds after the script ends.
         Script? debugScript = null;
@@ -61,7 +76,11 @@ public static class App
             DebugLog.Written += line => { lock (writer) writer.WriteLine(line); };
         }
 
-        Task.Run(Expressions.WarmUp);
+        Task.Run(() =>
+        {
+            Expressions.WarmUp();
+            _ = BuiltinScripts.Current;      // validates every built-in script once; bad entries are dropped and logged
+        });
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 
         Assets? assets = null;
@@ -106,7 +125,7 @@ public static class App
             var n = 0;
             DebugLog.Written += line =>
             {
-                if (!line.Contains("执行 ")) return;
+                if (!line.Contains("执行 ") && !line.Contains("开始脚本")) return;
                 var name = Path.Combine(shots, $"{++n:D3}.png");
                 pet.Dispatcher.BeginInvoke(async () =>
                 {
@@ -115,6 +134,9 @@ public static class App
                 });
             };
         }
+        // --open-chat (debug): open the chat box at start, as a click on Niko would.
+        // Dispatched, so scripts start on the running dispatcher (before app.Run() there is no synchronization context).
+        if (args.Contains("--open-chat")) pet.Dispatcher.BeginInvoke(pet.OpenChat);
         if (debugScript is not null)
             pet.Dispatcher.BeginInvoke(async () =>
             {
@@ -122,7 +144,9 @@ public static class App
                 echo!.WriteLine($"结果：{r.Reason}");
                 foreach (var n in r.Notes) echo.WriteLine("互动记录：" + n);
                 if (!quitAfter) return;
-                await Task.Delay(TimeSpan.FromSeconds(3));
+                // Quit once no script (a reply or greeting that took over included) has run for 5 s in a row.
+                for (var idle = 0; idle < 10; idle = pet.Director.IsRunning ? 0 : idle + 1)
+                    await Task.Delay(500);
                 pet.Close();
             });
         var code = app.Run();

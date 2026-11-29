@@ -40,6 +40,18 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(forget);
         var hint = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.Gray, Margin = new Thickness(0, 6, 0, 0) };
         panel.Children.Add(hint);
+        var tier = Row("模型能力", new ComboBox());
+        tier.Items.Add("基础（适合本地小模型）");
+        tier.Items.Add("完整（条件、变量、提问等）");
+        var tierHint = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.Gray, Margin = new Thickness(0, 4, 0, 0),
+            Text = "基础档只用说话、表情、动作、走动和选项；完整档还能用条件、变量、提问和等待点击。本地小模型建议选基础。" };
+        panel.Children.Add(tierHint);
+        var jsonMode = new CheckBox { Content = "JSON 模式（接口支持 response_format 时可以打开）", IsChecked = s.JsonMode, Margin = new Thickness(0, 8, 0, 0) };
+        panel.Children.Add(jsonMode);
+        // §7.1: until the player picks a tier, it follows the provider (full for Claude, basic otherwise).
+        var tierChosen = s.Tier is not null;
+        var settingTier = false;
+        tier.SelectionChanged += (_, _) => { if (!settingTier) tierChosen = true; };
         var scale = Row("大小", new ComboBox());
         foreach (var n in new[] { 1, 2, 3, 4 }) scale.Items.Add($"{n} 倍");
         scale.SelectedIndex = Math.Clamp(s.Scale, 1, 4) - 1;
@@ -49,7 +61,14 @@ public sealed class SettingsWindow : Window
         void Refresh()
         {
             var p = (Provider)provider.SelectedIndex;
-            url.IsEnabled = model.IsEnabled = key.IsEnabled = p != Provider.Offline;
+            url.IsEnabled = model.IsEnabled = key.IsEnabled = tier.IsEnabled = p != Provider.Offline;
+            jsonMode.Visibility = p == Provider.OpenAICompatible ? Visibility.Visible : Visibility.Collapsed;
+            if (!tierChosen)
+            {
+                settingTier = true;
+                tier.SelectedIndex = (int)Settings.DefaultTier(p);
+                settingTier = false;
+            }
             hint.Text = p switch
             {
                 Provider.OpenAICompatible => "接口地址填到 /v1 为止，例如本机 Ollama 是 http://localhost:11434/v1。聊天内容和记忆会发送给这个接口。",
@@ -58,6 +77,9 @@ public sealed class SettingsWindow : Window
             };
         }
         provider.SelectionChanged += (_, _) => Refresh();
+        settingTier = true;
+        tier.SelectedIndex = (int)s.EffectiveTier;
+        settingTier = false;
         provider.SelectedIndex = (int)s.Provider;
         Refresh();
 
@@ -103,6 +125,8 @@ public sealed class SettingsWindow : Window
             else if (forget.IsChecked == true || moved) s.SetApiKey("");
             s.Scale = scale.SelectedIndex + 1;
             s.Sound = sound.IsChecked == true;
+            s.Tier = tierChosen ? (Tier)tier.SelectedIndex : null;
+            s.JsonMode = jsonMode.IsChecked == true;
             s.Save();
             DialogResult = true;
         };
