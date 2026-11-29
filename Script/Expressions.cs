@@ -249,7 +249,7 @@ public static class Expressions
 
     // ---- environment → JSON
 
-    static string EnvJson(ExprEnv env)
+    internal static string EnvJson(ExprEnv env)
     {
         var now = env.Now;
         var root = new JsonObject

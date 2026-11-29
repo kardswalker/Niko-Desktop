@@ -41,6 +41,22 @@ public static class App
             catch (Exception e) { stdout.WriteLine("error: " + e.Message); return 1; }
         }
 
+        // --compute "code": run one compute in the sandbox (empty vars and session) and print the result, the log and the time.
+        if (args is ["--compute", var computeCode, ..])
+        {
+            using var stdout = Console();
+            SandboxEngine.Log = line => { DebugLog.Write(line); stdout.WriteLine("调试：" + line); };
+            stdout.WriteLine($"预热：{SandboxEngine.WarmUp().TotalMilliseconds:0} ms");
+            var env = new ExprEnv(new Dictionary<string, object?>(), new Dictionary<string, object?>(), DateTime.Now, settings.PlayerName);
+            var r = SandboxEngine.Run(Sandbox.Default, computeCode, env);
+            stdout.WriteLine($"结果：{r.KindName}（{r.Elapsed.TotalMilliseconds:0} ms）");
+            if (r.Message is { } m) stdout.WriteLine("消息：" + m);
+            if (r.Steps is { } steps) stdout.WriteLine("新步骤：" + steps.ToJsonString(Settings.Json));
+            else if (r.Ok) stdout.WriteLine("值：" + (Expressions.Node(r.Value)?.ToJsonString(Settings.Json) ?? "null"));
+            if (r.Log.Length > 0) stdout.WriteLine("log：\n" + r.Log + (r.LogTruncated ? "\n（log 超过 16 KB，后面的被丢弃）" : ""));
+            return r.Ok ? 0 : 1;
+        }
+
         // --validate file.json [basic|full]: check a script as if a model wrote it; exit code 0 means no errors.
         if (args is ["--validate", var validateFile, ..])
         {
