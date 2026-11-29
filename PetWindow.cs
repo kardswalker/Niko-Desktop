@@ -18,6 +18,11 @@ public sealed class PetWindow : Window, IPetStage
     Assets assets;
     readonly Image sprite = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    /// <summary>Checks for the daily snapshot: after a minute without scripts, once a day (p2-design.md §6.2).</summary>
+    readonly DispatcherTimer daily = new() { Interval = TimeSpan.FromSeconds(15) };
+    static readonly TimeSpan IdleBeforeDaily = TimeSpan.FromMinutes(1);
+    TimeSpan lastBusy;
+    bool snapshotting;
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly CancellationTokenSource life = new();
     readonly DialogStage dialogStage;
@@ -73,10 +78,27 @@ public sealed class PetWindow : Window, IPetStage
         LostMouseCapture += (_, _) => { pressed = dragging = false; };
         timer.Tick += (_, _) => Step();
         timer.Start();
-        Closed += (_, _) => { life.Cancel(); timer.Stop(); dialog?.Close(); };
+        daily.Tick += async (_, _) => await DailySnapshot();
+        daily.Start();
+        Closed += (_, _) => { life.Cancel(); timer.Stop(); daily.Stop(); dialog?.Close(); };
     }
 
     public Director Director => director;
+
+    async Task DailySnapshot()
+    {
+        if (director.IsRunning || pressed) { lastBusy = clock.Elapsed; return; }
+        if (snapshotting || clock.Elapsed - lastBusy < IdleBeforeDaily) return;
+        snapshotting = true;
+        try
+        {
+            var made = await Task.Run(() => Snapshots.Default.DailyIfNeededAsync(life.Token));
+            if (made is not null) DebugLog.Write($"每日快照：{made.FileName}");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception e) { DebugLog.Write("每日快照失败：" + e.Message); lastBusy = clock.Elapsed; }
+        finally { snapshotting = false; }
+    }
 
     /// <summary>Runs a script on this Niko. Exceptions never escape; the result says how it ended.</summary>
     public async Task<RunResult> Perform(Script script, ScriptSource source, RunKind kind, CancellationToken ct = default)

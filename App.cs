@@ -16,6 +16,7 @@ public static class App
         var settings = Settings.Load();
         Expressions.Log = DebugLog.Write;
         SandboxEngine.Log = DebugLog.Write;
+        Snapshots.Log = DebugLog.Write;
         if (Environment.GetEnvironmentVariable("NIKO_DEBUG") is "1") DebugLog.FilePath = Path.Combine(Settings.DataDir, "debug.log");
 
         // --ask "text" [--show-prompt]: one question without any window; prints the script and its diagnostics.
@@ -56,6 +57,20 @@ public static class App
             else if (r.Ok) stdout.WriteLine("值：" + (Expressions.Node(r.Value)?.ToJsonString(Settings.Json) ?? "null"));
             if (r.Log.Length > 0) stdout.WriteLine("log：\n" + r.Log + (r.LogTruncated ? "\n（log 超过 16 KB，后面的被丢弃）" : ""));
             return r.Ok ? 0 : 1;
+        }
+
+        // --snapshot: make a manual snapshot of the sandbox now and print its file name.
+        if (args is ["--snapshot", ..])
+        {
+            using var stdout = Console();
+            Snapshots.Log = line => stdout.WriteLine("调试：" + line);
+            try
+            {
+                var made = Task.Run(() => Snapshots.Default.CreateAsync(SnapshotReason.Manual)).GetAwaiter().GetResult();
+                stdout.WriteLine(made is null ? "没有创建快照。" : $"已创建：{made.FileName}（{made.Size} 字节）");
+                return made is null ? 1 : 0;
+            }
+            catch (Exception e) { stdout.WriteLine("error: " + e.Message); return 1; }
         }
 
         // --validate file.json [basic|full]: check a script as if a model wrote it; exit code 0 means no errors.
