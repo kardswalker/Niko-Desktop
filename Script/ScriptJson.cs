@@ -60,6 +60,7 @@ public static class ScriptJson
             case RememberStep rem: o["remember"] = rem.Text; break;
             case CloseDialogStep: o["close_dialog"] = true; break;
             case SetSessionStep ss: o["set_session"] = new JsonObject { ["key"] = ss.Key, ["value"] = JsonNode.Parse(ss.Value.GetRawText()) }; break;
+            case ComputeStep c: o["compute"] = c.Code; break;
             case AiSayStep ai:
                 var a2 = new JsonObject { ["hint"] = ai.Hint, ["fallback"] = ai.Fallback };
                 if (ai.Face is not null) a2["face"] = ai.Face;

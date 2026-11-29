@@ -20,7 +20,7 @@ namespace NikoDesktop;
 /// Rules of §4.2: host functions take and give JS values only; structured data crosses as JSON text; host errors become
 /// JS errors whose messages name sandbox paths only.
 /// </summary>
-public static class SandboxEngine
+public static partial class SandboxEngine
 {
     public const int MaxCodeLength = 4000;
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(2);
@@ -83,7 +83,8 @@ public static class SandboxEngine
     {
         var m = e.Message;
         var colon = m.IndexOf(": ", StringComparison.Ordinal);
-        return m.StartsWith("Line ", StringComparison.Ordinal) && colon > 0 ? m[(colon + 2)..] : m;
+        if (m.StartsWith("Line ", StringComparison.Ordinal) && colon > 0) m = m[(colon + 2)..];
+        return Location().Replace(m, "");   // the position counts the wrapper's line; we report our own line number
     }
 
     /// <summary>async, await, generators, yield, import, with, debugger anywhere in the tree (iterative walk).</summary>
@@ -221,6 +222,8 @@ public static class SandboxEngine
                 return fail(ComputeKind.Exception, "沙箱内部错误。");
         }
     }
+
+    [GeneratedRegex(@"\s*\((compute|host):\d+:\d+\)\s*$")] private static partial Regex Location();
 
     static readonly Regex CodeFrame = new(@"compute:(\d+):(\d+)", RegexOptions.CultureInvariant);
 

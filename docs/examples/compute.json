@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "steps": [
+    { "say": { "text": "我来算点东西。", "face": "speak" } },
+
+    { "compute": "var today = new Date(now.year, now.month - 1, now.day); var d = new Date(now.year, 2, 14); if (d < today) d = new Date(now.year + 1, 2, 14); log('today', today.toDateString(), 'target', d.toDateString()); return Math.round((d - today) / 86400000);",
+      "into": "days" },
+    { "say": "1. 离 3 月 14 日还有 ${vars.days} 天。" },
+
+    { "compute": "var n = (fs.readJson('files/example-counter.json') || { runs: 0 }).runs + 1; fs.writeJson('files/example-counter.json', { runs: n, last: now.date }); fs.append('files/example-log.txt', now.date + ' run ' + n + '\\n'); return n;",
+      "into": "runs" },
+    { "say": "2. 这个示例在我的小空间里跑过 ${vars.runs} 次了。" },
+
+    { "compute": "var lines = ['3. 这句是 compute 返回的新步骤。', '还可以一次返回好几步。']; return { steps: [{ emote: 'hop' }, { say: { text: lines[0], face: 'smile' } }, { say: lines[1] }] };" },
+
+    { "compute": "nobody.knows();", "into": "broken" },
+    { "say": { "text": "4. 坏掉的 compute 不会中断脚本：${vars.broken.kind}。", "face": "what" }, "when": "vars.broken.ok === false" },
+
+    { "compute": "return { steps: [{ dance: true }] };", "into": "badsteps" },
+    { "say": "返回不合规的步骤会被拒绝：${vars.badsteps.kind}。", "when": "vars.badsteps.ok === false" },
+
+    { "compute": "try { fs.write('memory/x.json', '{}'); return 'wrote'; } catch (e) { return e.message; }", "into": "ro" },
+    { "say": { "text": "memory/ 写不进去：${vars.ro}", "face": "cat" } }
+  ]
+}

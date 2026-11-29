@@ -95,6 +95,7 @@ public static class SchemaBuilder
             ["key"] = Str(),
             ["value"] = new JsonObject { ["anyOf"] = new JsonArray(Str(), Num(), new JsonObject { ["type"] = "boolean" }) },
         }, "key", "value"));
+        Add("compute", Str());   // p2-design.md §7.4: a JavaScript function body
         if (deeper)
         {
             Add("if", Str(), new() { ["then"] = Ref(next), ["else"] = Ref(next) }, "then");

@@ -181,7 +181,8 @@ public class ScriptJsonTests
               {"turn":"up"},{"emote":"nod"},{"sound":"ding"},{"wait":1.5},{"wait_for":"click","timeout":5,"into":"c"},
               {"choice":[{"label":"x","do":[{"say":"1"}]},{"label":"y","do":[]}],"timeout":30,"on_timeout":[{"say":"t"}],"into":"pick"},
               {"ask":"?","into":"a"},{"if":"vars.a","then":[{"stop":true}],"else":[{"remember":"r"}]},{"repeat":2,"do":[{"emote":"hop"}]},
-              {"set_session":{"key":"k","value":3}},{"ai_say":{"hint":"h","fallback":"f","face":"sad"}},{"close_dialog":true}
+              {"set_session":{"key":"k","value":3}},{"ai_say":{"hint":"h","fallback":"f","face":"sad"}},
+              {"compute":"return \"x\\n\" + 1;","into":"cx"},{"close_dialog":true}
             ]}
             """;
         var first = ScriptParser.Parse(json);
@@ -191,6 +192,7 @@ public class ScriptJsonTests
         Assert.True(second.Ok, written);
         Assert.Equal(written, ScriptJson.Write(second.Script!));
         Assert.Equal(ScriptWalk.All(first.Script!.Steps).Count(), ScriptWalk.All(second.Script!.Steps).Count());
+        Assert.Equal("return \"x\\n\" + 1;", second.Script!.Steps.OfType<ComputeStep>().Single().Code);
         Assert.Contains("薄", ScriptJson.Write(Script.Of(ScriptJson.Say(0, "薄煎饼", null))));   // no \u escapes
     }
 }
@@ -204,7 +206,7 @@ public class PromptAndSchemaTests
     {
         var prompt = ScriptPrompt.Build(tier);
         var examples = prompt.Split('\n').Where(l => l.StartsWith("{\"v\": 1, \"steps\": [{")).ToList();
-        Assert.Equal(3, examples.Count);
+        Assert.Equal(tier == Tier.Full ? 5 : 3, examples.Count);
         foreach (var e in examples)
         {
             var r = ScriptParser.ParseAndValidate(e, tier, ScriptSource.Model);
@@ -255,6 +257,56 @@ public class PromptAndSchemaTests
         }
         Assert.DoesNotContain("ai_say", schema.ToJsonString());
         Assert.Equal(tier == Tier.Full, schema.ToJsonString().Contains("\"when\""));
+    }
+
+    [Fact]
+    public void Full_tier_prompt_and_schema_have_compute_and_basic_has_not()
+    {
+        var basic = ScriptPrompt.Build(Tier.Basic);
+        var full = ScriptPrompt.Build(Tier.Full);
+        Assert.DoesNotContain("compute", basic);
+        Assert.DoesNotContain("fs.", basic);
+        Assert.Contains("### compute：在你的小空间里计算", full);
+        foreach (var f in new[] { "fs.read(", "fs.readJson(", "fs.write(", "fs.writeJson(", "fs.append(", "fs.exists(", "fs.list(", "fs.remove(", "fs.move(", "fs.usage(" })
+            Assert.Contains(f, full);
+        Assert.Contains("memory/ 和 scripts/ 只能读", full);
+        Assert.Contains("return { steps: [", full);
+        Assert.Contains("一律不执行", full);
+        Assert.Contains("大多数回复不需要 compute", full);
+
+        Assert.DoesNotContain("\"compute\"", SchemaBuilder.Build(Tier.Basic).ToJsonString());
+        var defs = SchemaBuilder.Build(Tier.Full)["$defs"]!.AsObject();
+        for (var level = 1; level <= 4; level++)
+        {
+            var compute = defs[$"steps{level}"]!["items"]!["anyOf"]!.AsArray()
+                .Single(v => v!["properties"]!.AsObject().ContainsKey("compute"))!;
+            Assert.Equal("string", compute["properties"]!["compute"]!["type"]!.GetValue<string>());
+            Assert.Equal(["compute"], compute["required"]!.AsArray().Select(x => x!.GetValue<string>()));
+            Assert.True(compute["properties"]!.AsObject().ContainsKey("when"));
+            Assert.True(compute["properties"]!.AsObject().ContainsKey("into"));
+        }
+    }
+
+    [Fact]
+    public async Task Compute_examples_in_the_prompt_work()
+    {
+        using var box = new TestBox();
+        var examples = ScriptPrompt.ComputeExamples.Split((char)10).Where(l => l.StartsWith("{\"v\"")).ToList();
+        Assert.Equal(2, examples.Count);
+        var lines = new List<string>();
+        foreach (var e in examples)
+        {
+            var parsed = ScriptParser.ParseAndValidate(e, Tier.Full, ScriptSource.Model);
+            Assert.True(parsed.Ok);
+            var rig = new Rig();
+            rig.Director.Sandbox = () => box.Sandbox;
+            var r = await rig.Director.RunAsync(parsed.Script!, ScriptSource.Model, rig.Session, CancellationToken.None);
+            Assert.Empty(r.Notes);
+            lines.AddRange(rig.Lines);
+        }
+        Assert.Equal("say speak 还有 105 天！ (last)", lines[0]);         // the rig's clock is 2026-11-29
+        Assert.StartsWith("say cat ", lines[1]);
+        Assert.Contains("\"told\"", box.Sandbox.Fs.Read("files/jokes.json"));
     }
 
     [Fact]
