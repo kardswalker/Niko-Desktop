@@ -1,6 +1,6 @@
 # Niko Desktop 设计文档
 
-> 状态：草案 v0.3（2026-11-29；P1 已实现，详细设计与实测结论见 [p1-design.md](p1-design.md)，摘要见 §10.1；P2 详细设计见 [p2-design.md](p2-design.md)）
+> 状态：草案 v0.3（2026-11-29；P1 已实现，详细设计与实测结论见 [p1-design.md](p1-design.md)，摘要见 §10.1；P2 已实现，详细设计与实测结论见 [p2-design.md](p2-design.md)，摘要见 §10.2）
 > 范围：从“会说话的桌宠”演进为“具有受控 Harness 能力的 AI 桌宠”的整体设计。
 > 本文描述目标形态与分阶段路线，具体实现以各阶段的代码为准，本文随之更新。
 > v0.2 吸收了 deepseek-harness、LingChat、Codex 三个项目的做法，取舍见附录 A。
@@ -333,7 +333,9 @@ P4 阶段的网址白名单、应用列表用设置里的简单列表维护；�
 | 返回值 / `log` 输出 | 64 KB / 16 KB | 4 KB |
 | 严格模式 | 是 | 是 |
 
-`compute` 的失败不抛出，而是返回结构化结果，`kind` 取值：`exception`、`timeout`、`statement_limit`、`memory_limit`、`output_limit`、`aborted`。输出超出上限时截断，并在结果里标记 `truncated: true`。
+`compute` 的失败不抛出，而是返回结构化结果 `{ok: false, kind, message}`，`kind` 取值：`exception`、`timeout`、`statement_limit`、`memory_limit`、`recursion_limit`、`invalid_output`、`output_limit`、`fs_limit`、`aborted`、`busy`（P2 定稿，见 p2-design.md §3.8）。`log` 输出超出上限时截断，并在结果里标记 `truncated: true`。
+
+P2 实测后另加了几项只收紧的限制：正则单次最多 1 秒、数组最长 100 万项、`repeat`/`padStart`/`padEnd`/`join` 生成的字符串最长 800 万字符；单次 `compute` 最多 200 次文件操作、写入 2 MB（§10.2）。
 
 后台任务（§6.6）中的代码可放宽时长，但仍受同样的访问限制。
 
@@ -376,8 +378,8 @@ P4 阶段的网址白名单、应用列表用设置里的简单列表维护；�
 ```
 
 ### 5.5 快照与完整性
-- 每天第一次启动时、每次后台整理之前，对 `sandbox\` 做快照（压缩包），默认保留 14 份。
-- 设置里可以“回滚到某个快照”；回滚和清空沙箱时，沙箱版本号加 1，供 P3 的整理任务判断历史是否变化过。
+- 每天第一次启动后空闲 1 分钟时、每次后台整理之前，对 `sandbox\` 做快照（压缩包），默认保留 14 份；最近一份“回滚前”快照不计入、总是保留；快照目录超过 500 MB 时从最旧的开始删除。
+- 设置里可以“回滚到某个快照”；回滚和清空沙箱时，沙箱版本号加 1（`sandbox-state.json`），供 P3 的整理任务判断历史是否变化过。回滚前逐项检查压缩包的路径（防止 zip-slip）和配额，先解压到旁边的临时目录再整体替换。
 - 写入记忆文件时先写临时文件再替换，避免写到一半损坏。
 - 记忆文件损坏时先备份为 `.broken` 再处理（沿用现有做法）。
 - 可选：用 DPAPI 加密 `memory\` 下的文件（后续阶段）。
@@ -647,6 +649,16 @@ P1 已按 [p1-design.md](p1-design.md) 实现，实测结论与偏差记在该�
 - **走动速度：** 脚本里的长距离 `move` 会加速，保证 10 秒内走到，否则走过整个屏幕要 30 多秒，必然撞上 15 秒的超时。
 - **对话框的“讲话模式”：** 脚本结束后由执行器通知对话框，讲话模式下 8 秒后自动关闭（`IDialogStage.ScriptEnded`）。
 - **组件参数：** P1 范围内以 p1-design.md 为准：`move` 的目标是 `left`/`right`/`left_edge`/`right_edge`/`center`/`back`/比例坐标（§4.3 表中的 `screen_corner` 未实现）；`remember` 在 P1 只有文字参数，`kind` 留给 P3。
+
+### 10.2 P2 的实际结论（2026-11-29）
+P2 已按 [p2-design.md](p2-design.md) 实现，实测结论与小决定记在该文末尾的“实现记录”。影响上位设计的几点：
+- **Jint 沙箱的写法：** 每次 `compute` 新建严格模式的引擎，`TimeoutInterval(2s)`、`MaxStatements(100_000)`、`LimitMemory(32MB)`、`LimitRecursion(64)`、取消令牌，另设 `RegexTimeout = 1s`、`MaxArraySize = 100 万`；`Date` 的时间源换成与 `now` 一致的时钟。宿主函数用 `ClrFunction`，只收发 JS 值，结构化数据以 JSON 文本过界；错误转成 JS 的 `Error`/`TypeError`，消息里只有沙箱内的相对路径。
+- **限额的实际次序：** 简单语句不到 1 微秒，所以普通死循环约 30 毫秒就因 10 万条语句被停下（`statement_limit`），2 秒的 `timeout` 只在昂贵的单条语句上触发。
+- **内存上限的局限：** Jint 按分配量计、在语句之间检查，一条语句可以先分配远超 32 MB 的内存（实测 `repeat`、`join` 能到数百 MB 乃至 2 GB）。已对最明显的几个字符串函数做了长度预检；更强的保证要靠独立进程（§5.1 的后续方案、P6）。
+- **预热：** 冷进程第一次运行约 0.5–0.6 秒；程序启动时表达式引擎已预热过 Jint，沙箱引擎的预热约 80 毫秒。
+- **锁：** 沙箱锁属于沙箱实例，程序只有一个默认沙箱，所以仍是进程级；`compute` 最多等 5 秒，否则 `busy`。
+- **快照：** 按上面 §5.5 实现；回滚前的快照总会创建，回滚失败时恢复旧目录。每日快照由一个持续检查的定时器触发，程序跨过午夜一直开着也会补做。
+- **调试：** 新增 `--compute`、`--snapshot`，以及验收用的 `--sandbox-window`。
 
 ---
 

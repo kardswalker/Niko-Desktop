@@ -9,7 +9,8 @@ public sealed class SettingsWindow : Window
     /// <summary>Set when the game folder changed and its files could be loaded.</summary>
     public Assets? NewAssets { get; private set; }
 
-    public SettingsWindow(Settings s)
+    /// <param name="stopScripts">Used by the sandbox window before a restore or clear.</param>
+    public SettingsWindow(Settings s, Action? stopScripts = null)
     {
         Title = "Niko 设置";
         Width = 480;
@@ -82,6 +83,11 @@ public sealed class SettingsWindow : Window
         settingTier = false;
         provider.SelectedIndex = (int)s.Provider;
         Refresh();
+
+        var space = new Button { Content = "Niko 的小空间…", Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 12, 0, 0) };
+        space.Click += (_, _) => new SandboxWindow(Sandbox.Default, Snapshots.Default, stopScripts ?? (() => { })) { Owner = this }.ShowDialog();
+        panel.Children.Add(space);
+        panel.Children.Add(new TextBlock { Text = "查看 Niko 存的文件、备份和回滚。", Foreground = Brushes.Gray, Margin = new Thickness(0, 4, 0, 0) });
 
         var save = new Button { Content = "保存", IsDefault = true, Padding = new Thickness(24, 5, 24, 5) };
         var cancel = new Button { Content = "取消", IsCancel = true, Padding = new Thickness(24, 5, 24, 5), Margin = new Thickness(8, 0, 0, 0) };

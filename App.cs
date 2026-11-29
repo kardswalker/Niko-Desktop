@@ -172,6 +172,9 @@ public static class App
         // --open-chat (debug): open the chat box at start, as a click on Niko would.
         // Dispatched, so scripts start on the running dispatcher (before app.Run() there is no synchronization context).
         if (args.Contains("--open-chat")) pet.Dispatcher.BeginInvoke(pet.OpenChat);
+        // --sandbox-window (debug): open the sandbox window at start, as Settings → "Niko 的小空间…" would.
+        if (args.Contains("--sandbox-window"))
+            pet.Dispatcher.BeginInvoke(() => new SandboxWindow(Sandbox.Default, Snapshots.Default, () => pet.CloseDialog("回滚或清空沙箱")).Show());
         if (debugScript is not null)
             pet.Dispatcher.BeginInvoke(async () =>
             {

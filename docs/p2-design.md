@@ -459,3 +459,93 @@ P2 不强制新增内置脚本。可以加一条只在调试时使用的示例�
 
 ### 实现记录
 编码会话把小决定与偏差记在这里，把实测结论（Jint API 的实际写法、预热耗时、各项限额的实测表现）也写在这里，格式参照 `p1-design.md` §10、§11。
+
+**实现记录（2026-11-29，编码会话；分支 `p2-sandbox`）**
+
+#### A. 实测结论
+
+1. **Jint 的写法（4.18.1，解析器 Acornima 1.9.1）。**
+   - 引擎：`new Engine(o => { o.Strict().TimeoutInterval(2s).MaxStatements(100_000).LimitMemory(32MB).LimitRecursion(64).CancellationToken(ct); o.Constraints.RegexTimeout = 1s; o.Constraints.MaxArraySize = 1_000_000; o.TimeSystem = …; })`。不调用 `AllowClr`，不注册程序集。后三项是实测后加的，见第 3、4 条。
+   - 宿主函数：`new ClrFunction(engine, "read", (thisObj, args) => JsValue, length)`，参数和返回值都是 `JsValue`。抛给 JS 的错误写成 `new JavaScriptException(engine.Intrinsics.TypeError, "中文消息")`，JS 里可以 `try/catch`，`e instanceof TypeError` 为真。
+   - 注入：前置脚本是一个函数表达式 `(function (envJson, read, …, log) { … })`，用 `engine.Invoke` 调用。它把环境 `JSON.parse` 后深度冻结，以不可写、不可配置的全局属性定义 `vars`/`session`/`now`/`user`/`fs`/`log`，并冻结 `fs` 和每个宿主函数。它返回 `serialize`/`pretty`/`parse` 三个辅助函数，只由宿主持有，代码看不到。这样不需要 `__env` 之类的全局变量。
+   - 宿主函数里需要 `JSON.parse` 时，调用前置脚本里保存的原始函数（`Function.Call`）。代码替换了 `JSON.parse` 也不影响 `fs.readJson`（有测试）。
+   - 运行代码：`engine.Evaluate("(function () {\n" + 代码 + "\n})", "compute")` 得到函数，再 `engine.Invoke(fn)`。异常的行号从 `JavaScriptException.JavaScriptStackTrace` 里的 `compute:行:列` 取，减 1 就是用户代码的行号。宿主函数抛出的错误也能定位到调用它的那一行。
+   - 时间：`o.TimeSystem` 换成 `DefaultTimeSystem` 的子类，`GetUtcNow()` 返回“`now` 的时刻 + 已运行的时间”。这样 `new Date()`、`Date.now()` 和 `now` 一致，测试里的假时钟也对 `Date` 生效。时区是本机时区。
+   - 语法预检：`new Parser().ParseScript(包装后的代码, "compute", strict: true)`。严格模式下 `with`、函数外的 `await`/`yield` 都是语法错误，为了按 §3.3 报 `compute.forbidden`，严格解析失败时再用 `(async function* () {` 包装、非严格模式解析一次；第二次解析成功并找到禁用写法时报 `forbidden`，否则报 `syntax`。语法错误消息去掉了 Acornima 附带的 `(compute:2:211)` 位置，因为那是包装后的行号。
+2. **预热耗时。** 冷进程（`--compute`）第一次运行约 520–630 毫秒（第一次还碰上磁盘冷启动时测到 988 毫秒）；之后同一进程内的小段代码 3–30 毫秒。程序启动时表达式引擎先预热过 Jint，所以沙箱引擎的预热只要约 80 毫秒。预热在启动时的后台线程里执行，`compute` 第一次运行前也会等它完成。
+3. **各项限额的实测表现。**
+
+   | 代码 | 结果 | 耗时 |
+   |---|---|---|
+   | `while(true){}` | `statement_limit` | 约 30 ms |
+   | `for (i < 1e7)` 空循环 | `statement_limit` | 约 50 ms |
+   | 20 万元素数组上循环 `indexOf` 5 万次 | `timeout` | 2.02 s |
+   | 无限递归 | `recursion_limit` | 约 13 ms |
+   | 循环 `push('x'.repeat(1e5))` | `memory_limit` | 约 40 ms |
+   | 循环 `JSON.stringify` 一个 2 万项的数组 | `memory_limit` | 约 0.5 s |
+   | `/(a+)+$/.test('a'×28 + 'b')` | `timeout`（正则超时） | 未设置正则时限时 10 s；设为 1 s 后约 1.05 s |
+   | 返回 `'x'.repeat(70000)` | `output_limit` | 约 30 ms |
+
+   - **10 万条语句比 2 秒先到。** Jint 每条简单语句不到 1 微秒，所以普通死循环约 30 毫秒就会因为语句数被停下，`timeout` 只有昂贵的单条语句（大数组遍历、正则）才会触发。这比设计预想的更安全，但 §9.2 第 3 条的预期（“2 秒左右返回 `timeout`”）不成立，见 C 节。
+   - **内存限额按“分配量”计，在语句之间检查。** 因此反复序列化也会触发 `memory_limit`。更重要的是，**一条语句可以先分配远超 32 MB 的内存再被发现**：实测 `'x'.repeat(2**28)` 让进程峰值到 526 MB，`new Array(300).join(4M 字符的字符串)` 到 2073 MB（之后才因为 Jint 的字符串长度上限报错）。为此加了第 4 条的防护。
+4. **在设计之外加的防护（只收紧，不放宽）。**
+   - `RegexTimeout = 1 秒`：一个正则是一条语句，否则会按 Jint 默认的 10 秒运行。
+   - `MaxArraySize = 100 万`：`new Array(2e6)` 直接失败（报 `memory_limit`）。
+   - 前置脚本替换了 `String.prototype.repeat`、`padStart`、`padEnd` 和 `Array.prototype.join`：先算出结果长度，超过 800 万字符（约 16 MB）就抛 `RangeError`，不去真正生成。加上之后，上面两个例子的峰值降到 45–54 MB。代码可以自己再改这些原型方法，但拿不回原始函数。其他内置函数（例如 `replace`）仍然可能在一条语句里分配较多内存，这是进程内沙箱的已知局限，见 D 节。
+5. **`Function('return this')()` 在严格引擎里返回 `undefined`**（Jint 的 `Strict()` 让 `Function` 构造出的函数也是严格的），`(0, eval)('this')` 返回 `globalThis`。两者都只能拿到 JS 对象，全局对象上没有任何 .NET 相关的名字（有测试列出全局属性名逐一检查）。
+
+#### B. 小决定
+
+**文件系统**
+1. **锁按沙箱实例。** 新增 `Sandbox` 类，把路径、文件系统和锁放在一起；程序只用 `Sandbox.Default`，所以锁仍是进程级的。测试各自建沙箱，互不干扰，否则并行测试会互相等出 `busy`。
+2. **预算是“粘住”的。** 超出一次以后，之后的每个文件调用都失败；即使代码用 `try/catch` 吞掉了错误，结果仍是 `fs_limit`。每个 `fs` 调用都算一次操作（包括读和 `usage`）。`append` 按实际写回的整个文件计入写入字节数，因为它的开销就是整个文件。
+3. 写入时拒绝以 `.tmp-` 加 8 位十六进制结尾的文件名，否则这种文件会被 `list` 隐藏、在启动时被当成临时文件删掉。
+4. `fs.read` 拒绝读超过 1 MB 的文件（玩家从外面放进来的大文件）。`fs.list` 不列出符号链接和目录联接，目录不存在时返回 `null`，接受结尾的 `/`。
+5. `fs.move` 只移动文件；允许只改大小写的重命名。`fs.remove` 不能删除 `files/`、`memory/`、`scripts/` 这三个目录本身。
+6. 保留名额外包括 `COM¹²³`、`LPT¹²³`，以及 `CON .txt` 这类去掉空格后是保留名的写法。路径长度按 UTF-16 字符计。
+7. 错误消息里可以出现代码自己写的路径（例如“路径“C:/x”不能带盘符”），但不会出现宿主的真实路径；最终的失败消息还会把沙箱根目录替换掉，作为第二道保险。
+8. 写入失败时，临时文件被删除，目标文件保持原样（用测试钩子模拟替换前失败）。
+
+**compute**
+9. 代码长度按 UTF-16 字符计（与引擎的检查一致）；只有空白的代码报 `arg.range`。
+10. 引擎运行前自己再做一次语法和结构检查，所以 `--compute` 和未经校验的代码也不能跳出包装，不合格时结果为 `exception`。
+11. `import`/`export` 声明在脚本模式下本来就是语法错误，报 `compute.syntax`；`import()` 和 `import.meta` 报 `compute.forbidden`。
+12. 返回值里**任何位置**出现函数、Symbol、BigInt 都报 `invalid_output`（用 `JSON.stringify` 的 replacer 检查），不只检查最外层。对象里值为 `undefined` 的键照 JSON 规则丢弃，`NaN` 变成 `null`，`Date` 变成 ISO 字符串。是否“只有 `steps` 一个键”在序列化之后判断。
+13. `log` 的 16 KB 按 UTF-8 字节计，在字符边界处截断；多次调用用换行连接；Symbol 按 `Symbol(描述)` 输出。
+14. 返回新步骤时，`into` 先写入 `null`，再执行新步骤；新步骤可以写自己的变量，包括同名变量，执行完不会被 `null` 覆盖（`StepResult.IntoDone`）。
+15. 新步骤没通过检查时，互动记录里最多带 3 条诊断，用“；”连接；所有 compute 记录都截到 200 字以内（结尾“…。）”）。
+16. `busy` 按 §3.8 也写互动记录。`aborted` 时 Director 抛出取消，整段脚本结束，不写记录。
+17. 返回步骤用 `Director.Tier`（程序里是设置的当前档位）校验，按 §3.7 的字面意思：内置或调试脚本在基础档下运行 compute 时，返回的步骤也要符合基础档。
+18. 外来标记：新增 `ITainted` 接口，`Tainted<object?>` 可以包装任何值；`Expressions.Node` 会解开它，所以 `${}` 和 `when` 照常能读。
+19. `ScriptJson.Write` 支持 `compute`。这一点影响历史记录：模型写的含 compute 的脚本存进历史时不会丢掉代码。
+20. 提示词的日期示例用 `if`/`else`，不用两个带 `when` 的 `say`（P1 §11 第 3、4 条：后面只剩被跳过的步骤时，前一句仍会等待阅读时间）。笑话示例的失败判断写成 `vars.r && vars.r.ok === false`，因为返回新步骤时 `into` 是 `null`。
+21. 线程测试用真正的 WPF `Dispatcher`：compute 运行约 1 秒，期间 20 毫秒的 `DispatcherTimer` 至少跑了 5 次，compute 结束后 Director 回到调度线程继续。
+
+**快照**
+22. 同一秒内的同类快照，文件名后加 `-2`、`-3`。快照目录里不符合命名规则的文件不列出、不清理。
+23. 压缩包不含临时文件；被别的程序锁住的文件跳过并写日志；空目录不单独保存，三个子目录在回滚时补上。
+24. 回滚时即使当前沙箱为空，也先做 `before-restore` 快照。压缩包的检查还包括：大小写不同的重复路径、解压时按实际字节数核对配额（不只相信压缩包声明的大小）；压缩包里的临时文件名直接跳过。沙箱根目录本身是目录联接时拒绝回滚。临时目录是沙箱旁边的 `sandbox.restore-xxxxxxxx` 和 `sandbox.old-xxxxxxxx`。
+25. 每日快照：一个 15 秒的定时器检查“没有脚本在运行、没有按住 Niko”已持续 1 分钟，且快照目录里没有当天的 `daily`。因为是持续检查，程序跨过午夜一直开着时也会补做当天的快照。
+26. 按总大小删除快照后，本次运行内打开管理窗口会提示；快照目录超过 500 MB 时也提示。
+27. 版本号文件先写临时文件再替换。文件损坏时按 0 处理。
+28. 新增调试参数 `--sandbox-window`：启动时直接打开沙箱管理窗口（验收时用 UI 自动化操作它）。`PetWindow.CloseDialog` 改为 `internal`，供管理窗口在回滚、清空前取消脚本、关闭对话框。
+
+#### C. 手动验收（§9.2）
+测试数据目录在会话的临时文件夹里，`GameDir` 指向 `D:\Niko-Desktop\oneshot`，没有读写 `%APPDATA%\NikoDesktop`。没有任何 API 密钥。
+
+| # | 结果 | 说明 |
+|---|---|---|
+| 1 | **部分验证** | 没有真实模型。提示词里的日期示例脚本用 `--run-script` 演出正常；Director 测试里，2026-11-29 算出离 3 月 14 日还有 105 天。真实模型会不会这样写，需要有密钥时用 `--ask "算算离 3 月 14 日还有几天"` 确认 |
+| 2 | **部分验证** | 同上。笑话示例脚本用 `--run-script` 连续演出 3 次，`files/jokes.json` 出现，`told` 按“讲完一轮再重来”记录 |
+| 3 | **与预期不同** | `--compute "while(true){}"` 约 30 毫秒返回 `statement_limit`，不是 2 秒的 `timeout`（原因见 A.3）。程序不卡住这一点满足。用大数组循环 `indexOf` 的代码得到 `timeout`，耗时 2.02 秒 |
+| 4 | 通过 | 管理窗口显示“已用 6 B / 50 MB，文件 1 / 2000（版本 0）”和快照列表；点“立即备份”后列表从 6 项变成 7 项 |
+| 5 | 通过 | 往 `files/` 放测试文件 → 回滚到刚才的手动备份 → 文件消失，版本 1 → 回滚到“回滚前” → 文件回来，版本 2。确认框文字与 §6.4 一致 |
+| 6 | **部分验证** | 没有改系统日期（属于系统设置）。验证的是“当天第一次启动”：沙箱里有文件、没有当天快照时启动，60 秒后出现 `sandbox-…-daily.zip`。跨日的判断由单元测试覆盖 |
+| 7 | **部分验证** | P1 的 299 个测试全部通过；基础档的提示词和 Schema 里没有 compute；`basic-steps.json` 用 `--run-script` 正常演出（以 `close_dialog` 结束）。没有和真实的基础档模型聊天 |
+
+第 4、5 条是用 Windows UI 自动化脚本操作窗口完成的（桌面操作工具识别不了这个开发版程序），没有真人点击。
+
+#### D. 留给规划会话的问题
+1. **§9.2 第 3 条的预期需要改。** 按现在的限额，普通死循环总是先撞上语句数上限。可以把验收改成“`statement_limit`，程序不卡住”，或者另给一段会超时的代码。我没有改限额。
+2. **进程内沙箱的内存峰值。** 内存上限只在语句之间检查，一条内置函数调用仍可能短暂分配较多内存（已防住最明显的 `repeat`/`pad`/`join`）。如果以后要更强的保证，就是 P6 的独立进程方案。
+3. §10 原有的待定问题（检查与使用之间的时间差、外来内容写进文件后丢失标记、配额数值、玩家直接编辑文件）都没有变化。

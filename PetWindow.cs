@@ -154,7 +154,7 @@ public sealed class PetWindow : Window, IPetStage
 
     static void Edit(string path) => Process.Start(new ProcessStartInfo("notepad.exe", $"\"{path}\"") { UseShellExecute = true });
 
-    void CloseDialog(string reason)
+    internal void CloseDialog(string reason)
     {
         director.CancelCurrent(reason);
         dialog?.Close();
@@ -163,7 +163,7 @@ public sealed class PetWindow : Window, IPetStage
     void OpenSettings()
     {
         CloseDialog("打开设置");
-        var w = new SettingsWindow(settings);
+        var w = new SettingsWindow(settings, () => CloseDialog("回滚或清空沙箱"));
         if (w.ShowDialog() != true) return;
         if (w.NewAssets is { } a) assets = a;
         var bottom = y + Height;
