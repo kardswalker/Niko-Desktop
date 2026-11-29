@@ -1,0 +1,20 @@
+# Build output
+bin/
+obj/
+dist/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Local runtime data (never commit keys or chat memory)
+config.json
+memory.json
+
+# OneShot game files must never be committed
+oneshot/
+*.exe
+*.dll
