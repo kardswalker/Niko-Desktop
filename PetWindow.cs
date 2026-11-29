@@ -87,8 +87,8 @@ public sealed class PetWindow : Window, IPetStage
         return r;
     }
 
-    // ai_say goes to the model in M5; until then every request falls back.
-    Task<AiSayResult> AiSay(AiSayRequest request, CancellationToken ct) => Task.FromResult(new AiSayResult(false, "", ""));
+    // ai_say: one line from the model; Director falls back on failure or after 20 s.
+    Task<AiSayResult> AiSay(AiSayRequest request, CancellationToken ct) => Brain.AiSay(settings, request, ct);
 
     void ApplyScale()
     {
@@ -178,41 +178,39 @@ public sealed class PetWindow : Window, IPetStage
         Follow();
         // §5.4: a greeting replaces idle talk; during a reply or another greeting the box only switches to chat mode.
         if (director.CurrentKind == RunKind.Idle || (!director.IsRunning && fresh))
-            _ = Perform(Greeting(), ScriptSource.Builtin, RunKind.Greeting, d.Life);
+            _ = Perform(BuiltinScripts.Greeting(settings.PlayerName), ScriptSource.Builtin, RunKind.Greeting, d.Life);
     }
 
-    // Replaced by the built-in script library in M6.
-    Script Greeting() => Script.Of(new SayStep("steps[0]", null, null,
-        settings.PlayerName.Length > 0 ? $"噢！{settings.PlayerName}。怎么了？" : "噢！怎么了？", "smile"));
-
-    Script Idle()
-    {
-        var r = Brain.Idle();
-        return Script.Of(new SayStep("steps[0]", null, null, r.Text, r.Face));
-    }
-
-    /// <summary>The player sent a line: ask the model, then perform its answer.</summary>
+    /// <summary>The player sent a line: ask for a script, then perform it.</summary>
     async Task Reply(DialogWindow d, string message)
     {
         director.CancelCurrent("玩家发了新消息");
         d.BeginThinking();
+        var notes = session.Notes.Take();
         Script script;
+        ScriptSource source;
         var ok = false;
         try
         {
-            var reply = await Brain.Ask(settings, message, d.Life);
-            script = Script.Of(new SayStep("steps[0]", null, null, reply.Text, reply.Face));
+            var reply = await Brain.AskScript(settings, message, notes, d.Life);
+            script = reply.Script;
+            source = settings.Provider == Provider.Offline ? ScriptSource.Builtin : ScriptSource.Model;
+            if (reply.Degraded) DebugLog.Write("回复已降级：" + string.Join("；", reply.Diagnostics.Where(x => x.Severity == Severity.Error)));
+            if (reply.Notice is { } notice)                     // e.g. JSON mode not supported: tell the player after the reply
+                script = script with { Steps = [.. script.Steps, ScriptJson.Say(script.Steps.Count, "（" + notice + "）", "what")] };
             ok = true;
         }
         catch (Exception e)
         {
             if (d.Life.IsCancellationRequested) return;          // the box was closed while waiting
+            session.Notes.AddRange(notes);                       // not sent: keep them for the next try
             // Network and API failures end here: say what happened and keep the typed message for a retry.
-            script = Script.Of(new SayStep("steps[0]", null, null, "我好像... 连不上了。\n" + (e is TaskCanceledException ? "请求超时。" : e.Message), "distressed"));
+            script = Script.Of(ScriptJson.Say(0, "我好像... 连不上了。\n" + (e is TaskCanceledException ? "请求超时。" : e.Message), "distressed"));
+            source = ScriptSource.Builtin;
         }
         if (d.Life.IsCancellationRequested) return;
         d.EndThinking(clearInput: ok);
-        await Perform(script, ok ? ScriptSource.Model : ScriptSource.Builtin, RunKind.Reply, d.Life);
+        await Perform(script, source, RunKind.Reply, d.Life);
     }
 
     // ---- mouse
@@ -288,7 +286,7 @@ public sealed class PetWindow : Window, IPetStage
         if (dialog is null && now > nextIdleTalk)       // now and then a remark of its own (fixed lines, no network)
         {
             nextIdleTalk = now + 480 + Random.Shared.Next(600);
-            _ = Perform(Idle(), ScriptSource.Builtin, RunKind.Idle);
+            _ = Perform(BuiltinScripts.Idle(), ScriptSource.Builtin, RunKind.Idle);
             return;
         }
 

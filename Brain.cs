@@ -3,32 +3,142 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Anthropic;
+using Anthropic.Exceptions;
 using Anthropic.Models.Beta.Messages;
 
 namespace NikoDesktop;
 
-public sealed record Reply(string Face, string Text, string Remember = "");
+/// <summary>A reply as a script. <paramref name="RawJson"/> is what the model wrote last (or the script itself when degraded).</summary>
+public sealed record ScriptReply(Script Script, string RawJson, IReadOnlyList<Diagnostic> Diagnostics, bool Degraded, int Rounds = 0, string? Notice = null);
 
-public static class Brain
+public static partial class Brain
 {
     public const string DefaultClaudeModel = "claude-opus-5-5";
-    public static readonly string[] Faces =
-        ["normal", "smile", "speak", "surprised", "shock", "sad", "less_sad", "cry", "upset", "distressed", "what", "huh", "yawn", "eyeclosed", "pancakes", "cat"];
+    /// <summary>Model turns per interaction, rewrites included (§3.7).</summary>
+    public const int MaxRounds = 3;
+    public const string RefusalText = "唔... 这个我不知道该怎么说。我们聊点别的吧？";
 
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
 
-    /// <summary>Asks the configured provider. Memory is only written when an answer arrived.</summary>
-    public static async Task<Reply> Ask(Settings s, string message, CancellationToken ct = default)
+    /// <summary>Set once the API turned the expanded schema down; later requests go without a schema (§6.7, §10.1).</summary>
+    static volatile bool schemaRejected;
+
+    sealed record Completion(string Text, bool Refused, string? Notice = null);
+
+    // ---- replies
+
+    /// <summary>
+    /// Asks for a script (§6.2): the model answers, the validator checks, a failing answer gets up to two rewrites, and
+    /// what still fails is degraded (§6.3). Only the final script goes into the history. Network errors on the first
+    /// request are thrown; the caller says so to the player.
+    /// </summary>
+    public static async Task<ScriptReply> AskScript(Settings s, string message, IReadOnlyList<string> notes, CancellationToken ct = default)
     {
-        if (s.Provider == Provider.Offline) return Offline(message);
+        if (s.Provider == Provider.Offline)
+        {
+            var offline = BuiltinScripts.OfflineReply(message);
+            return new(offline, ScriptJson.Write(offline), [], false);
+        }
+        var tier = s.EffectiveTier;
         var memory = Memory.Load();
-        var reply = s.Provider == Provider.Claude
-            ? await AskClaude(s, memory, message, ct)
-            : await AskOpenAI(s, memory, message, ct);
-        memory.Add(message, reply.Text, reply.Remember);
-        return reply;
+        var system = SystemPrompt(s, memory, ScriptPrompt.Build(tier));
+        var user = InteractionNotes.Compose(notes, message);
+        var convo = memory.History.ToList();
+        convo.Add(new("user", user));
+        var schema = SchemaBuilder.Build(tier);
+
+        Script? final = null;
+        string raw = "";
+        string? notice = null;
+        IReadOnlyList<Diagnostic> diagnostics = [];
+        var degraded = false;
+        var round = 0;
+        while (round < MaxRounds)
+        {
+            round++;
+            Completion c;
+            try { c = await Complete(s, system, convo, schema, 8000, ct); }
+            catch (Exception e) when (round > 1 && e is not OperationCanceledException)
+            {
+                DebugLog.Write($"重写请求失败，改用降级：{e.Message}");
+                break;
+            }
+            notice ??= c.Notice;
+            if (c.Refused)
+            {
+                final = Script.Of(ScriptJson.Say(0, RefusalText, "what"));
+                raw = c.Text;
+                degraded = true;
+                break;
+            }
+            raw = c.Text;
+            var parsed = ScriptParser.ParseAndValidate(Fallback.ExtractJson(raw), tier, ScriptSource.Model);
+            diagnostics = parsed.Diagnostics;
+            if (parsed.Ok) { final = parsed.Script; break; }
+            DebugLog.Write($"第 {round} 轮脚本不合格：{string.Join("；", parsed.Errors)}");
+            if (round < MaxRounds)
+            {
+                convo.Add(new("assistant", raw));
+                convo.Add(new("user", RewriteRequest(parsed.Diagnostics)));
+            }
+        }
+        if (final is null)
+        {
+            final = Fallback.Degrade(raw);
+            degraded = true;
+        }
+        memory.AddTurn(user, ScriptJson.Write(final));
+        memory.Save();
+        return new(final, degraded ? ScriptJson.Write(final) : raw, diagnostics, degraded, round, notice);
     }
+
+    /// <summary>The follow-up turn asking for a corrected script; the rewrite turns never enter the history.</summary>
+    public static string RewriteRequest(IReadOnlyList<Diagnostic> diagnostics)
+    {
+        var b = new StringBuilder("你的脚本有以下问题：\n");
+        foreach (var d in diagnostics.Where(d => d.Severity == Severity.Error)) b.Append("- ").Append(d).Append('\n');
+        b.Append("只输出修正后的完整 JSON。");
+        return b.ToString();
+    }
+
+    /// <summary>One line for an ai_say step (§6.4): no history, and nothing is written to it.</summary>
+    public static async Task<AiSayResult> AiSay(Settings s, AiSayRequest req, CancellationToken ct = default)
+    {
+        if (s.Provider == Provider.Offline) return new(false, "", "");
+        var system = SystemPrompt(s, Memory.Load(), $$"""
+            ## 这一次
+            根据提示说一句话，只输出一个 JSON 对象 {"face": "表情名", "text": "Niko 说的话"}，不要输出别的内容。
+            face 只能是：{{string.Join(", ", Faces.Names)}}
+            """);
+        var c = await Complete(s, system, [new("user", "提示：" + req.Hint)], SchemaBuilder.AiSay(), 1000, ct);
+        if (c.Refused) return new(false, "", "");
+        return ReadLine(c.Text, req.Face);
+    }
+
+    /// <summary>Reads {face, text}; plain text is taken as it is.</summary>
+    public static AiSayResult ReadLine(string raw, string? defaultFace)
+    {
+        var json = Fallback.ExtractJson(raw);
+        if (json.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                string Get(string n) => doc.RootElement.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : "";
+                var text = Get("text");
+                if (text.Length > 0) return new(true, Faces.Normalize(Get("face")) ?? Faces.OrDefault(defaultFace), Fallback.Truncate(text, 300));
+            }
+            catch (JsonException) { }
+            return new(false, "", "");
+        }
+        var plain = raw.Trim();
+        return plain.Length > 0 ? new(true, Faces.OrDefault(defaultFace), Fallback.Truncate(plain, 300)) : new(false, "", "");
+    }
+
+    // ---- prompt
 
     /// <summary>The persona file is copied to the data folder on first use, where the player may edit it.</summary>
     public static string PersonaPath
@@ -47,130 +157,117 @@ public static class Brain
         }
     }
 
-    static string SystemPrompt(Settings s, Memory m)
+    [GeneratedRegex(@"^## 回复格式[^\n]*\n(?:(?!## )[^\n]*(?:\n|$))*", RegexOptions.Multiline)]
+    private static partial Regex ReplyFormatSection();
+
+    /// <summary>
+    /// Removes the "## 回复格式" section (heading up to the next "## " heading or the end) from a persona written before P1,
+    /// so its old JSON format does not fight the script format (§6.10). Everything else stays as it is.
+    /// </summary>
+    public static string StripReplyFormat(string persona) => ReplyFormatSection().Replace(persona.Replace("\r\n", "\n"), "");
+
+    public static string SystemPrompt(Settings s, Memory m, string format)
     {
-        var b = new StringBuilder(File.ReadAllText(PersonaPath));
+        var b = new StringBuilder(StripReplyFormat(File.ReadAllText(PersonaPath)).TrimEnd());
+        b.Append("\n\n").Append(format.TrimEnd()).Append('\n');
         b.Append($"\n## 现在\n时间：{DateTime.Now:yyyy-MM-dd dddd HH:mm}\n");
         if (s.PlayerName.Length > 0) b.Append($"玩家的名字：{s.PlayerName}\n");
         if (m.Facts.Count > 0) b.Append("\n## 你记得的事\n- ").AppendJoin("\n- ", m.Facts).Append('\n');
         return b.ToString();
     }
 
-    static async Task<Reply> AskOpenAI(Settings s, Memory m, string message, CancellationToken ct)
+    // ---- providers
+
+    static Task<Completion> Complete(Settings s, string system, IReadOnlyList<Turn> convo, JsonObject? schema, int maxTokens, CancellationToken ct) =>
+        s.Provider == Provider.Claude ? CompleteClaude(s, system, convo, schema, maxTokens, ct) : CompleteOpenAI(s, system, convo, maxTokens, ct);
+
+    static async Task<Completion> CompleteOpenAI(Settings s, string system, IReadOnlyList<Turn> convo, int maxTokens, CancellationToken ct)
     {
         if (s.BaseUrl.Length == 0 || s.Model.Length == 0) throw new InvalidOperationException("请先在设置里填写接口地址和模型名。");
-        var messages = new List<object> { new { role = "system", content = SystemPrompt(s, m) } };
-        messages.AddRange(m.History.Select(t => (object)new { role = t.Role, content = t.Text }));
-        messages.Add(new { role = "user", content = message });
+        var messages = new JsonArray { new JsonObject { ["role"] = "system", ["content"] = system } };
+        foreach (var t in convo) messages.Add(new JsonObject { ["role"] = t.Role, ["content"] = t.Text });
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, s.BaseUrl.TrimEnd('/') + "/chat/completions")
+        async Task<(bool Ok, int Status, string Body)> Send(bool jsonMode)
         {
-            Content = new StringContent(JsonSerializer.Serialize(new { model = s.Model, messages }), Encoding.UTF8, "application/json"),
-        };
-        if (s.ApiKey is { Length: > 0 } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        using var res = await Http.SendAsync(req, ct);
-        var body = await res.Content.ReadAsStringAsync(ct);
-        if (!res.IsSuccessStatusCode) throw new InvalidOperationException($"接口返回 {(int)res.StatusCode}：{Short(body)}");
+            var body = new JsonObject { ["model"] = s.Model, ["messages"] = messages.DeepClone(), ["max_tokens"] = maxTokens };
+            if (jsonMode) body["response_format"] = new JsonObject { ["type"] = "json_object" };
+            using var req = new HttpRequestMessage(HttpMethod.Post, s.BaseUrl.TrimEnd('/') + "/chat/completions")
+            {
+                Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            if (s.ApiKey is { Length: > 0 } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            using var res = await Http.SendAsync(req, ct);
+            return (res.IsSuccessStatusCode, (int)res.StatusCode, await res.Content.ReadAsStringAsync(ct));
+        }
+
+        string? notice = null;
+        var r = await Send(s.JsonMode);
+        // §6.8: a service that does not know response_format gets the request once more without it.
+        if (!r.Ok && s.JsonMode && r.Status == 400 && r.Body.Contains("response_format", StringComparison.OrdinalIgnoreCase))
+        {
+            DebugLog.Write("接口不支持 response_format，去掉后重试。");
+            notice = "这个接口不支持 JSON 模式，可以在设置里把“JSON 模式”关掉。";
+            r = await Send(false);
+        }
+        if (!r.Ok) throw new InvalidOperationException($"接口返回 {r.Status}：{Short(r.Body)}");
         try
         {
-            using var doc = JsonDocument.Parse(body);
+            using var doc = JsonDocument.Parse(r.Body);
             var text = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "";
-            return Parse(text);
+            return new(text, false, notice);
         }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException)
         {
-            throw new InvalidOperationException("看不懂接口的返回内容：" + Short(body));
+            throw new InvalidOperationException("看不懂接口的返回内容：" + Short(r.Body));
         }
     }
 
-    static async Task<Reply> AskClaude(Settings s, Memory m, string message, CancellationToken ct)
+    static async Task<Completion> CompleteClaude(Settings s, string system, IReadOnlyList<Turn> convo, JsonObject? schema, int maxTokens, CancellationToken ct)
     {
         if (s.ApiKey.Length == 0) throw new InvalidOperationException("请先在设置里填写 Claude API 密钥。");
         var client = s.BaseUrl.Length > 0
             ? new AnthropicClient { ApiKey = s.ApiKey, BaseUrl = s.BaseUrl.TrimEnd('/') }
             : new AnthropicClient { ApiKey = s.ApiKey };
         var model = s.Model.Length > 0 ? s.Model : DefaultClaudeModel;
-
-        var messages = m.History.Select(t => t.Role == "user"
+        var messages = convo.Select(t => t.Role == "user"
             ? (BetaMessageParam)new BetaUserMessageParam { Content = t.Text }
             : new BetaAssistantMessageParam { Content = t.Text }).ToList();
-        messages.Add(new BetaUserMessageParam { Content = message });
 
-        var schema = new Dictionary<string, JsonElement>
-        {
-            ["type"] = JsonSerializer.SerializeToElement("object"),
-            ["properties"] = JsonSerializer.SerializeToElement(new
-            {
-                face = new { type = "string", @enum = Faces },
-                text = new { type = "string" },
-                remember = new { type = "string" },
-            }),
-            ["required"] = JsonSerializer.SerializeToElement(new[] { "face", "text", "remember" }),
-            ["additionalProperties"] = JsonSerializer.SerializeToElement(false),
-        };
-        var format = new BetaJsonOutputFormat { Schema = schema };
         // Opus 5.5 / 5 and Sonnet 5.5 take an effort level and the server-side refusal fallback; other models may not.
         var current = model.StartsWith("claude-opus-5") || model.StartsWith("claude-sonnet-5-5");
-        var request = new MessageCreateParams
+        MessageCreateParams Request(JsonObject? format)
         {
-            Model = model,
-            MaxTokens = 8000,
-            System = SystemPrompt(s, m),
-            Messages = messages,
-            OutputConfig = current ? new BetaOutputConfig { Effort = Effort.Low, Format = format } : new BetaOutputConfig { Format = format },
-        };
-        if (current) request = request with { Betas = ["server-side-fallback-2026-07-01"], Fallbacks = new Default() };
+            BetaOutputConfig? output = format is null
+                ? (current ? new BetaOutputConfig { Effort = Effort.Low } : null)
+                : current
+                    ? new BetaOutputConfig { Effort = Effort.Low, Format = new BetaJsonOutputFormat { Schema = ToSchema(format) } }
+                    : new BetaOutputConfig { Format = new BetaJsonOutputFormat { Schema = ToSchema(format) } };
+            var request = new MessageCreateParams { Model = model, MaxTokens = maxTokens, System = system, Messages = messages };
+            if (output is not null) request = request with { OutputConfig = output };
+            if (current) request = request with { Betas = ["server-side-fallback-2026-07-01"], Fallbacks = new Default() };
+            return request;
+        }
 
-        var res = await client.Beta.Messages.Create(request, ct);
-        if (res.StopReason == "refusal") return new("what", "唔……这个我不知道该怎么说。我们聊点别的吧？");
+        BetaMessage res;
+        var useSchema = schema is not null && !schemaRejected;
+        try { res = await client.Beta.Messages.Create(Request(useSchema ? schema : null), ct); }
+        catch (AnthropicBadRequestException e) when (useSchema)
+        {
+            // §10.1: the expanded schema is the first choice; if this API or model turns it down, go on without one.
+            DebugLog.Write("Claude 不接受脚本 Schema，改为不带 Schema：" + e.Message);
+            schemaRejected = true;
+            res = await client.Beta.Messages.Create(Request(null), ct);
+        }
+        if (res.StopReason == "refusal") return new("", true);
         var text = new StringBuilder();
         foreach (var block in res.Content)
             if (block.TryPickText(out var t)) text.Append(t.Text);
         if (text.Length == 0) throw new InvalidOperationException("Claude 没有返回文字。");
-        return Parse(text.ToString());
+        return new(text.ToString(), false);
     }
 
-    /// <summary>Reads the JSON answer; a model that ignored the format still gets its words shown.</summary>
-    public static Reply Parse(string raw)
-    {
-        int a = raw.IndexOf('{'), b = raw.LastIndexOf('}');
-        if (a >= 0 && b > a)
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(raw[a..(b + 1)]);
-                string Get(string name) => doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
-                var text = Get("text");
-                if (text.Length > 0) return new(Faces.Contains(Get("face")) ? Get("face") : "normal", text, Get("remember"));
-            }
-            catch (JsonException) { }
-        }
-        var plain = raw.Trim();
-        return new("normal", plain.Length > 0 ? plain : "……");
-    }
+    static Dictionary<string, JsonElement> ToSchema(JsonObject schema) =>
+        JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(schema.ToJsonString())!;
 
     static string Short(string s) => s.Length > 200 ? s[..200] + "…" : s;
-
-    public static Reply Offline(string message)
-    {
-        bool Has(params string[] words) => words.Any(w => message.Contains(w, StringComparison.OrdinalIgnoreCase));
-        if (Has("煎饼", "松饼", "pancake")) return new("pancakes", "薄煎饼！你也喜欢吗？");
-        if (Has("你好", "嗨", "hello")) return new("smile", "噢！你好。我们又见面了。");
-        if (Has("晚安", "再见", "拜拜")) return new("smile", "嗯，晚安。做个好梦。");
-        if (Has("难过", "伤心", "累")) return new("less_sad", "噢... 那先歇一会儿吧。我在这里陪你。");
-        if (Has("喵", "猫")) return new("upset", "我不是猫！");
-        return Pick(
-            new("what", "嗯... 我现在还听不太懂。接上 AI 以后应该就可以了。"),
-            new("huh", "那个... 你能在设置里帮我接上 AI 吗？"),
-            new("smile", "嗯，我在听。"));
-    }
-
-    public static Reply Idle() => Pick(
-        new("yawn", "*哈欠*... 有点困了。"),
-        new("smile", "这里的地面好平。村子里可没有这样的路。"),
-        new("huh", "等等，那些小方块是做什么用的？"),
-        new("pancakes", "不知道这里... 有没有薄煎饼。"),
-        new("normal", "你还在忙吗？记得喝点水。"));
-
-    static Reply Pick(params Reply[] list) => list[Random.Shared.Next(list.Length)];
 }

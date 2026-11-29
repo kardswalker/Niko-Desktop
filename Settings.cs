@@ -20,6 +20,14 @@ public sealed class Settings
     public int Scale { get; set; } = 2;
     public bool Wander { get; set; } = true;
     public bool Sound { get; set; } = true;
+    /// <summary>Model capability chosen by the player; null in an old config.json (then see <see cref="EffectiveTier"/>).</summary>
+    public Tier? Tier { get; set; }
+    /// <summary>OpenAI-compatible only: ask for response_format json_object.</summary>
+    public bool JsonMode { get; set; }
+
+    /// <summary>The player's choice, or the default: full for Claude, basic for everything else (§7.1).</summary>
+    public Tier EffectiveTier => Tier ?? DefaultTier(Provider);
+    public static Tier DefaultTier(Provider p) => p == Provider.Claude ? NikoDesktop.Tier.Full : NikoDesktop.Tier.Basic;
 
     public static string DataDir { get; } =
         Environment.GetEnvironmentVariable("NIKO_DATA_DIR") is { Length: > 0 } d

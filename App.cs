@@ -17,14 +17,25 @@ public static class App
         Expressions.Log = DebugLog.Write;
         if (Environment.GetEnvironmentVariable("NIKO_DEBUG") is "1") DebugLog.FilePath = Path.Combine(Settings.DataDir, "debug.log");
 
-        // --ask "text": one question without any window, for checking the connection.
-        if (args is ["--ask", var question])
+        // --ask "text" [--show-prompt]: one question without any window; prints the script and its diagnostics.
+        if (args is ["--ask", var question, ..])
         {
             using var stdout = Console();
+            var tier = settings.EffectiveTier;
+            stdout.WriteLine($"对话方式：{settings.Provider}，模型能力：{(tier == Tier.Full ? "完整" : "基础")}");
+            if (args.Contains("--show-prompt"))
+            {
+                stdout.WriteLine("---- 系统提示 ----");
+                stdout.WriteLine(Brain.SystemPrompt(settings, Memory.Load(), ScriptPrompt.Build(tier)));
+                stdout.WriteLine("---- 结束 ----");
+            }
             try
             {
-                var r = Task.Run(() => Brain.Ask(settings, question)).GetAwaiter().GetResult();
-                stdout.WriteLine($"[{r.Face}] {r.Text} | remember: {r.Remember}");
+                var r = Task.Run(() => Brain.AskScript(settings, question, [])).GetAwaiter().GetResult();
+                stdout.WriteLine($"回合：{r.Rounds}，降级：{(r.Degraded ? "是" : "否")}");
+                foreach (var d in r.Diagnostics) stdout.WriteLine(d.Display);
+                if (r.Notice is { } notice) stdout.WriteLine("提示：" + notice);
+                stdout.WriteLine(ScriptJson.Write(r.Script, indented: true));
                 return 0;
             }
             catch (Exception e) { stdout.WriteLine("error: " + e.Message); return 1; }
